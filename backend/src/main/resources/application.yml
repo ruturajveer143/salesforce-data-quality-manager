@@ -1,0 +1,53 @@
+server:
+  address: 127.0.0.1
+  port: 8080
+
+spring:
+  application:
+    name: salesforce-data-quality-manager
+  datasource:
+    url: jdbc:h2:mem:dqauditdb;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
+    driverClassName: org.h2.Driver
+    username: sa
+    password: ""
+  jpa:
+    database-platform: org.hibernate.dialect.H2Dialect
+    hibernate:
+      ddl-auto: update
+    show-sql: false
+  h2:
+    console:
+      enabled: false # Disabled by default for loopback security
+
+dataquality:
+  # Condition 1: Configurable record ID storage and retention policy
+  audit:
+    # Storage modes: HASHED, PSEUDONYMIZED, FULL, NONE
+    record-id-mode: HASHED
+    retention-days: 30
+    auto-purge-enabled: true
+
+  # Condition 2: 256-bit cryptographically secure session token and loopback origin
+  security:
+    token-length-bits: 256
+    # SEC-06 Remediation: Exact Extension ID allowlisting
+    allowed-extension-id: "ikjppnacdcbkblmpnlaeaaofmnopgbjk"
+    allowed-origin-prefix: "chrome-extension://"
+    enforce-exact-origin: true
+    token-rotation-grace-period-seconds: 60
+    # SEC-07 Remediation: Local pairing key file path (auto-generated in user home if null)
+    pairing-key-path: null
+
+  # Condition 3: Configurable archive field for custom object consolidation (null by default)
+  consolidation:
+    archive-field-name: null # Set to custom field API name (e.g., 'Status__c') or leave null to skip
+    archive-value: "Merged"
+
+  # Regional phone configuration (Strictly no guessing of missing country codes)
+  phone:
+    default-region: "US"
+    enforce-explicit-country-code: false
+
+  # Ephemeral in-memory customer data cache (RAM only, 30 min sliding window)
+  cache:
+    ttl-minutes: 30

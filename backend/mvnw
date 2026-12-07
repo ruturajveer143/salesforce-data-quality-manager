@@ -1,0 +1,13 @@
+#!/bin/sh
+# ----------------------------------------------------------------------------
+# Maven Wrapper Shell Script
+# ----------------------------------------------------------------------------
+BASE_DIR="$PWD"
+WRAPPER_JAR="$BASE_DIR/.mvn/wrapper/maven-wrapper.jar"
+
+if [ ! -f "$WRAPPER_JAR" ]; then
+    echo "[MVNW] Error: Maven wrapper jar not found: $WRAPPER_JAR"
+    exit 1
+fi
+
+exec java -jar "$WRAPPER_JAR" "$@"

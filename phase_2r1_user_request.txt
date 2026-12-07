@@ -1,0 +1,290 @@
+<USER_REQUEST>
+Phase 2R.1 + 2R.2 — Testing Mode Integrity Fixes + Professional Duplicate Review Workspace
+I am currently testing Salesforce Data Quality Manager against my connected Salesforce Developer Edition OrgA with Developer Testing Mode ON.
+I manually identified several functional inconsistencies and UI problems. Fix these existing issues and redesign the Duplicate Review interface in the same implementation.
+Do not introduce unrelated new features.
+PART A — FIX EXISTING FUNCTIONALITY
+1. Merge Safety Wizard — Read-Only Restriction
+The current Merge Safety Preview modal still displays:
+Read-Only Simulation
+Execute Merge Disabled in Read-Only Mode
+Explicit user approval required
+Developer Testing Mode is already ON.
+Investigate why the Merge Safety Wizard is still operating in Read-Only mode.
+Requirements:
+Trace the complete execution path from the UI to the backend.
+Identify whether the wizard uses a separate execution pipeline from Proposal Management.
+Integrate Developer Testing Mode into the actual wizard execution path.
+Allow actual Salesforce merge execution for eligible operations in my authorized Developer Edition org while Testing Mode is ON.
+Keep merge field-survivorship selection and merge preview functional.
+Do not use mock execution when actual live execution is expected.
+Do not display simulated success as live Salesforce success.
+Preserve actual Salesforce native merge behavior and child record reparenting.
+Do not merely enable the frontend button. Backend execution must be real.
+2. Data Recovery Snapshot Listing Inconsistency
+The current Snapshot UI reports:
+Snapshot created successfully with 84 records.
+Stored Snapshot table displays 0 records.
+Snapshot ID and Snapshot Name/Label are missing.
+Investigate the actual snapshot storage and retrieval pipeline.
+Check:
+Snapshot creation response.
+Snapshot metadata persistence.
+Snapshot IDs.
+Snapshot record payload.
+Org-specific isolation.
+Snapshot listing API.
+Frontend rendering and bindings.
+Snapshot inspect and compare functionality.
+Fix the root cause.
+Acceptance criteria:
+A snapshot containing 84 records must display the correct record count.
+Snapshot ID must display correctly.
+Snapshot Name must display correctly.
+Inspect must display actual snapshot records.
+Compare must use actual persisted snapshot data.
+Refresh must not corrupt or reset snapshot metadata.
+Do not hardcode values.
+3. Mock Execution vs Live Execution Integrity
+Merge History Transaction Inspector currently shows contradictory information:
+Source Mode: MOCK.
+Execution Duration: 0 ms.
+Salesforce Sync: PENDING.
+Salesforce Record ID: Not yet synchronized.
+Last Sync Attempt: No sync attempted yet.
+Yet the transaction summary claims Live Salesforce merge succeeded.
+Investigate all execution modes and transaction status mappings.
+Requirements:
+MOCK must never be reported as actual live Salesforce execution.
+Testing Mode should use the genuine Salesforce execution pipeline when live execution is expected.
+If execution is simulated, label it SIMULATED.
+If execution fails, report the actual failure.
+Capture actual Salesforce responses and record IDs where applicable.
+Investigate the 0 ms duration and pending sync states.
+Do not fabricate success states or API responses.
+4. Operational Audit Logs
+The Operational Event Logs page currently displays:
+No operational audit logs recorded yet.
+However, Merge History contains multiple transactions.
+Investigate:
+Merge History.
+Operational Event Logs.
+Local audit persistence.
+Execution event generation.
+Audit retrieval APIs.
+UI rendering.
+Requirements:
+Actual merge, update, cleanup and recovery operations must generate appropriate audit events.
+Operational events must be persisted.
+Operational Logs must display real events.
+Preserve append-only audit behavior where intended.
+Do not fabricate events.
+5. Salesforce Audit Sync Endpoint
+The application reports:
+Endpoint not found: /api/audit/sync/PROP-MERGE-85E36246
+Investigate:
+Backend endpoint registration.
+Routing.
+HTTP method.
+API path mismatch.
+Extension API invocation.
+Payload.
+Transaction ID handling.
+Implement the correct endpoint or fix the existing client routing.
+Requirements:
+Local audit remains the primary source of audit data.
+Salesforce synchronization remains optional.
+Failed synchronization must not corrupt local audit history.
+Synchronization status must accurately reflect the actual result.
+PART B — PROFESSIONAL DUPLICATE REVIEW REDESIGN
+6. Replace the Current Plain Duplicate List
+The current Duplicate Review UI displays clusters as plain text:
+Cluster ID.
+Match percentage.
+Suggested master.
+Record IDs.
+Preview Merge Safety button.
+This is insufficient for actual duplicate decision-making.
+Redesign the Duplicate Review module into a professional enterprise-grade Duplicate Decision & Merge Workspace.
+Do not build another duplicate detection engine.
+Reuse the existing duplicate detection engine, live record retrieval and merge functionality.
+7. Cluster Card Design
+Display duplicate clusters using clean, compact, expandable cards.
+Each cluster should display:
+Cluster ID.
+Salesforce object.
+Match confidence percentage.
+Match classification: High Confidence, Possible Match, Review Required.
+Matching reason.
+Suggested master record.
+Number of records involved.
+Review status.
+Expand/Review action.
+Example:
+LIVE-DUP-002
+Lead | 81% Match | Possible Match
+Matching Signals: Fuzzy Name + Company
+Suggested Master: Rahul Sharma
+2 records involved
+Review Cluster →
+Keep the cluster list compact and professional.
+Avoid excessive badges, clutter, raw IDs dominating the screen or unstructured text.
+8. Record Comparison Workspace
+When the user expands a cluster or clicks Review Cluster, open a dedicated comparison workspace.
+The actual Salesforce records must be fetched and displayed in a structured table.
+Example:
+| Field | Master Record | Duplicate Record |
+| First Name | Rahul | Rahul |
+| Last Name | Sharma | Sharma Enterprises |
+| Company | Apex Industrial | Apex Industrial |
+| Email | [rahul@company.com](mailto:rahul@company.com) | [rahul@company.com](mailto:rahul@company.com) |
+| Phone | 9876543210 | Blank |
+| Status | Qualified | Open |
+| Lead Source | Website | Trade Show |
+These are illustrative values only.
+Fetch actual live Salesforce data.
+Comparison Requirements
+Display actual field values from Salesforce.
+Display relevant accessible fields, not just fields used for matching.
+Clearly identify identical values.
+Highlight conflicting values.
+Clearly identify blank values.
+Visually identify the suggested master.
+Clearly distinguish master from duplicate records.
+Display record IDs in a compact format.
+Display Salesforce field labels rather than API names wherever metadata is available.
+Handle dates, phone numbers, picklists, text, lookup fields, nulls and long values properly.
+Avoid displaying raw JSON.
+Do not fabricate fields or values.
+The comparison workspace must remain usable even when the object contains many fields.
+9. Field Survivorship Selection
+For fields supported by the Salesforce native merge API, allow the user to select which value should survive.
+For conflicting values, allow:
+Keep Master Value.
+Use Duplicate Value.
+The selected value must be visibly highlighted.
+For identical values, display a clear Same Value indicator without unnecessary selection controls.
+For blank fields, clearly display Blank / Not populated.
+Do not silently overwrite fields.
+Do not claim unsupported Salesforce fields can be selected during native merge.
+Validate field survivorship against the actual Salesforce native merge API capabilities.
+10. Change Master Record
+Allow users to change the proposed master record within the cluster.
+Provide a clear Select as Master action.
+When the master is changed:
+Update the comparison layout.
+Update field survivorship controls.
+Update the merge preview.
+Update the merge payload.
+Recalculate which record will be retained.
+Recalculate which records will be merged.
+Update the master indicator.
+Master selection must never change silently.
+11. Match Intelligence Panel
+Provide a compact explanation panel describing why the records were identified as duplicates.
+Example:
+Match Signals:
+Email: Exact Match
+Company: Exact Match
+First Name: Exact Match
+Last Name: Partial Match
+Phone: No Match
+Display actual match signals from the existing duplicate detection engine.
+Do not fabricate matching evidence.
+12. Merge Review Workflow
+Within the comparison workspace, provide:
+Change Master.
+Review Field Values.
+Preview Merge.
+Cancel Review.
+Preview Merge must open the existing Merge Safety Wizard with:
+Selected master.
+Selected duplicate records.
+Selected surviving field values.
+Do not build a new merge engine.
+Reuse the existing Salesforce merge execution pipeline.
+The Developer Testing Mode must apply consistently to eligible operations.
+The final merge preview must clearly show which record will remain and which records will be merged.
+PART C — UI DESIGN REQUIREMENTS
+13. Design Direction
+The UI must look like a polished commercial Data Quality product.
+Requirements:
+Professional enterprise design.
+Clean spacing and alignment.
+Consistent typography.
+Minimal but meaningful colors.
+Neutral surfaces.
+Clear distinction between master and duplicate records.
+Responsive comparison layout.
+Sticky table headers where appropriate.
+Compact and meaningful status indicators.
+No excessive badges.
+No unstructured record ID lists.
+No unnecessary empty space.
+No oversized buttons.
+No plain-text comparison.
+The Duplicate Review interface should feel like a real data governance and merge decision tool, not a developer prototype.
+The cluster list should remain compact.
+The expanded comparison workspace should provide detailed review without overwhelming the main screen.
+14. Technical Constraints
+Inspect existing code before modifying it.
+Reuse the existing duplicate detection engine.
+Reuse live Salesforce record retrieval.
+Reuse the existing Merge Safety Wizard.
+Reuse the existing merge execution pipeline.
+Do not introduce mock Salesforce records.
+Do not hardcode field values.
+Use Salesforce metadata for field labels and field types where available.
+Support Lead, Account and Contact initially.
+Preserve architecture for additional objects.
+Preserve existing scanning, proposals, merge history, audit logs and recovery functionality.
+Keep local data and customer data local.
+Do not introduce external AI services or transmit customer data externally.
+Do not execute bulk merges during development.
+PART D — TARGETED VERIFICATION
+Perform targeted verification only for the changes made.
+Merge Safety Wizard
+Verify that actual Salesforce execution is available in Testing Mode on controlled test records.
+Data Recovery
+Verify:
+Snapshot create.
+Snapshot list.
+Snapshot inspect.
+Snapshot compare.
+Metadata and record count.
+Execution Integrity
+Verify that MOCK and LIVE execution are reported accurately.
+Audit Logs
+Verify actual audit event persistence and retrieval.
+Salesforce Audit Sync
+Verify the endpoint and report genuine synchronization results.
+Duplicate Review
+Manually or through controlled test verification:
+Expand a duplicate cluster.
+Load actual live records.
+Compare field values.
+Identify matching and conflicting fields.
+Change master record.
+Select surviving values.
+Preview merge.
+Execute on a controlled test pair using Testing Mode.
+Confirm the actual Salesforce result.
+Confirm audit history.
+Do not perform bulk merges.
+Do not mark any functionality as PASS based solely on compilation, mock responses or UI rendering.
+FINAL REPORT
+After implementation, provide:
+Root causes identified.
+Files modified.
+APIs modified or reused.
+UI changes.
+Actual Salesforce operations verified.
+Verification results.
+Remaining limitations.
+Exact manual testing steps.
+Fix the existing inconsistencies first, then implement the Duplicate Review Workspace.
+Do not declare success until actual connected Salesforce data and the actual UI confirm the functionality.
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-11-27T11:00:31+05:30.
+</ADDITIONAL_METADATA>

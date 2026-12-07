@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Salesforce Data Quality</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="popup-container">
+    <div class="header">
+      <div class="logo-group">
+        <div class="logo-badge">DQ</div>
+        <div>
+          <h2>Data Quality Manager</h2>
+          <span class="subtitle">Zero-Pairing Automatic Engine</span>
+        </div>
+      </div>
+      <span class="status-dot" id="statusDot" title="Backend Status"></span>
+    </div>
+
+    <div class="card context-card">
+      <div class="info-row">
+        <span class="label">Backend:</span>
+        <span class="val" id="popupBackendStatus">Connecting...</span>
+      </div>
+      <div class="info-row">
+        <span class="label">Salesforce Tab:</span>
+        <span class="val" id="popupSfTabStatus">Not Detected</span>
+      </div>
+      <div class="info-row">
+        <span class="label">Salesforce Session:</span>
+        <span class="val" id="popupSfSessionStatus">Not Authenticated</span>
+      </div>
+      <div class="info-row">
+        <span class="label">Organization:</span>
+        <span class="val highlight" id="activeOrgName">None</span>
+      </div>
+      <div class="info-row">
+        <span class="label">Org ID / Env:</span>
+        <span class="val" id="activeOrgId" style="font-family:monospace;font-size:11px;">-</span>
+      </div>
+      <div class="info-row">
+        <span class="label">Current Object:</span>
+        <span class="val" id="activeObject">None</span>
+      </div>
+      <div class="info-row">
+        <span class="label">Security:</span>
+        <span class="val badge-secure">Native Bootstrap (256-bit)</span>
+      </div>
+    </div>
+
+    <button id="openSidepanelBtn" class="btn-primary">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+        <line x1="15" y1="3" x2="15" y2="21"></line>
+      </svg>
+      Open Quality Workbench
+    </button>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

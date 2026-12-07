@@ -1,0 +1,1353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Salesforce Data Quality Workbench</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <div class="workbench">
+    <!-- Top Unified Application Header -->
+    <header class="app-header">
+      <div class="header-left">
+        <button id="sidebarToggleBtn" class="btn-sidebar-toggle" title="Toggle Navigation Sidebar" type="button" aria-label="Toggle Sidebar">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="6" x2="21" y2="6"></line>
+            <line x1="3" y1="18" x2="21" y2="18"></line>
+          </svg>
+        </button>
+        <div class="header-branding">
+          <div class="logo">DQ</div>
+          <h1>Salesforce Data Quality Manager</h1>
+        </div>
+      </div>
+
+      <div class="header-right">
+        <div class="header-status-pill pill-neutral" id="chipBackend" title="Local Python Backend Status">
+          <span class="chip-dot chip-off" id="indBackendDot"></span>
+          <span class="pill-label">Backend:</span>
+          <strong class="pill-val" id="indBackendVal">Stopped</strong>
+        </div>
+
+        <div class="header-status-pill pill-disconnected" id="headerSfPill" title="Active Salesforce Connection">
+          <span class="org-status-dot disconnected" id="orgStatusDot"></span>
+          <span class="pill-label">Salesforce:</span>
+          <strong class="pill-val" id="orgConnBadge">Disconnected</strong>
+          <span class="header-org-subtle" id="headerOrgName">-</span>
+          <button id="orgActionBtn" class="btn btn-xs btn-outline-primary hidden" type="button">Connect</button>
+        </div>
+
+        <div class="header-toggles">
+          <label class="header-toggle-item" id="advancedDetailsToggleWrapper" title="Show Salesforce Record IDs and Field API names">
+            <span>Advanced</span>
+            <span class="dev-switch">
+              <input type="checkbox" id="advancedDetailsToggle">
+              <span class="dev-slider"></span>
+            </span>
+            <span id="advancedDetailsLabel" class="header-toggle-state">OFF</span>
+          </label>
+          <label class="header-toggle-item" id="devTestingToggleWrapper" title="Testing Mode (Developer Edition orgs only)">
+            <span>Testing Mode</span>
+            <span class="dev-switch">
+              <input type="checkbox" id="devTestingModeToggle">
+              <span class="dev-slider"></span>
+            </span>
+            <span id="devTestingModeLabel" class="header-toggle-state">OFF</span>
+          </label>
+        </div>
+
+        <button id="headerRefreshBtn" class="btn btn-sm btn-header-action" type="button" title="Refresh Live Data Quality Metrics">
+          <span>Refresh</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Phase 2R: Developer Testing Mode Active Banner -->
+    <div id="devTestingBanner" class="dev-testing-banner hidden">
+      <div style="display:flex; align-items:center; gap:8px;">
+        <span><strong>TESTING MODE ACTIVE</strong> &bull; Developer Org: <strong id="dtmOrgName">Developer Edition OrgA</strong> (<code id="dtmOrgId" style="font-size:11px; color:#92400e;">00Dak000018GKPAEA4</code>) &bull; Approval bypass enabled for test operations.</span>
+      </div>
+      <span class="tag tag-testing-mode">DEV MODE</span>
+    </div>
+
+    <!-- Main App Layout: Sidebar Navigation + Main Content Area -->
+    <div class="app-layout">
+      <!-- Sidebar Navigation -->
+      <aside class="sidebar-nav" id="sidebarNav">
+        <div class="sidebar-title">WORKSPACE</div>
+        <nav class="nav-menu">
+          <button class="nav-item active" data-view="dashboardView" id="navDashboard" type="button" title="Executive Overview">
+            <span class="nav-label">Dashboard</span>
+          </button>
+          <button class="nav-item" data-view="duplicatesView" id="navDuplicates" type="button" title="Duplicate Detection & Management">
+            <span class="nav-label">Duplicates</span>
+          </button>
+          <button class="nav-item" data-view="qualityView" id="navQuality" type="button" title="Data Quality & Field Cleansing">
+            <span class="nav-label">Data Quality</span>
+          </button>
+          <button class="nav-item" data-view="proposalsView" id="navProposals" type="button" title="Proposal Management Center">
+            <span class="nav-label">Proposals</span>
+            <span id="navProposalBadge" class="nav-badge hidden">0</span>
+          </button>
+          <button class="nav-item" data-view="recoveryView" id="navRecovery" type="button" title="Data Recovery &amp; Undo Center">
+            <span class="nav-label">Data Recovery</span>
+          </button>
+          <button class="nav-item" data-view="mergeHistoryView" id="navMergeHistory" type="button" title="Merge History & Analytics">
+            <span class="nav-label">Merge History</span>
+          </button>
+          <button class="nav-item" data-view="auditLogsView" id="navAuditLogs" type="button" title="Audit Trail & Operational Logs">
+            <span class="nav-label">Audit Logs</span>
+          </button>
+          <button class="nav-item" data-view="reportsView" id="navReports" type="button" title="RFC 4180 CSV Reports & Exports">
+            <span class="nav-label">Reports / Export</span>
+          </button>
+          <button class="nav-item" data-view="settingsView" id="navSettings" type="button" title="Salesforce OAuth & Local Settings">
+            <span class="nav-label">Settings</span>
+          </button>
+        </nav>
+        <div class="sidebar-footer">
+          <span class="sidebar-version">Version 1.0.0</span>
+        </div>
+      </aside>
+
+      <!-- Main Content Area -->
+      <main class="main-content" id="mainContent">
+
+        <!-- ======================================================== -->
+        <!-- VIEW 1: EXECUTIVE DASHBOARD (ACTIVE BY DEFAULT)          -->
+        <!-- ======================================================== -->
+        <section id="dashboardView" class="view-panel active">
+          <!-- Dashboard Header Bar -->
+          <div class="dashboard-header-bar">
+            <div>
+              <h2 class="dashboard-title">Data Quality Overview</h2>
+              <p class="dashboard-subtitle">Duplicate Intelligence, Field Hygiene &amp; Audit Traceability</p>
+            </div>
+            <div class="dashboard-actions">
+              <span class="dash-sync-pill" id="dashSyncPill">Org Ready</span>
+              <button id="dashRefreshBtn" class="btn btn-secondary btn-sm" type="button" title="Refresh Live Dashboard Metrics">Refresh</button>
+            </div>
+          </div>
+
+          <!-- TOP SUMMARY CARDS -->
+          <div class="dashboard-top-cards">
+            <div class="dash-card" data-nav-target="duplicatesView" title="View Scanned Salesforce Records">
+              <div class="dash-card-info">
+                <span class="dash-card-label">Total Records</span>
+                <span class="dash-card-value" id="dashTotalRecords">0</span>
+                <span class="dash-card-sub" id="dashTotalRecordsSub">Active Scanned Dataset</span>
+              </div>
+            </div>
+
+            <div class="dash-card" data-nav-target="duplicatesView" title="View Duplicate Clusters">
+              <div class="dash-card-info">
+                <span class="dash-card-label">Duplicate Records</span>
+                <span class="dash-card-value" id="dashDuplicateRecords">0</span>
+                <span class="dash-card-sub" id="dashDuplicateRecordsSub">In Candidate Clusters</span>
+              </div>
+            </div>
+
+            <div class="dash-card" data-nav-target="proposalsView" title="View Proposal Management Center">
+              <div class="dash-card-info">
+                <span class="dash-card-label">Pending Proposals</span>
+                <span class="dash-card-value" id="dashPendingProposals">0</span>
+                <span class="dash-card-sub" id="dashPendingProposalsSub">Ready for Review</span>
+              </div>
+            </div>
+
+            <div class="dash-card" data-nav-target="qualityView" title="View Data Quality & Normalization Issues">
+              <div class="dash-card-info">
+                <span class="dash-card-label">Quality Issues</span>
+                <span class="dash-card-value" id="dashQualityIssues">0</span>
+                <span class="dash-card-sub" id="dashQualityIssuesSub">Phone, Email, Missing</span>
+              </div>
+            </div>
+
+            <div class="dash-card dash-card-score" data-nav-target="dashboardView" title="Overall Data Quality Score">
+              <div class="dash-card-info" style="width:100%;">
+                <span class="dash-card-label">Overall Quality Score</span>
+                <span class="dash-card-value" id="dashQualityScore">100%</span>
+                <div class="quality-score-track">
+                  <div class="quality-score-fill" id="dashQualityScoreBar" style="width:100%;"></div>
+                </div>
+                <span class="dash-card-sub" id="dashQualityScoreSub">Clean &amp; Verified</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- CHARTS (Pure SVG backed by real API metrics) -->
+          <div class="dashboard-charts-grid">
+            <div class="chart-card">
+              <div class="chart-header">
+                <div class="chart-title-group">
+                  <span class="chart-title">Duplicate Distribution by Object</span>
+                </div>
+                <span class="chart-badge" id="chartDupsBadge">0 Total</span>
+              </div>
+              <div class="chart-body" id="chartDupsByObject"></div>
+            </div>
+
+            <div class="chart-card">
+              <div class="chart-header">
+                <div class="chart-title-group">
+                  <span class="chart-title">Data Quality Issues by Category</span>
+                </div>
+                <span class="chart-badge" id="chartIssuesBadge">0 Issues</span>
+              </div>
+              <div class="chart-body" id="chartIssuesByCategory"></div>
+            </div>
+
+            <div class="chart-card full-span-chart">
+              <div class="chart-header">
+                <div class="chart-title-group">
+                  <span class="chart-title">Data Quality &amp; Merge Activity Trend</span>
+                </div>
+                <span class="chart-badge" id="chartTrendBadge">Recent Activity</span>
+              </div>
+              <div class="chart-body" id="chartQualityTrend"></div>
+            </div>
+          </div>
+
+          <!-- BOTTOM SECTION: Recent Activity + Quick Actions -->
+          <div class="dashboard-bottom-grid">
+            <div class="section-card recent-activity-card">
+              <div class="section-card-header">
+                <div class="section-card-title">Recent Activity &amp; Sync Status</div>
+                <span class="status-pill-small" id="activityCountBadge">Live Feed</span>
+              </div>
+              <div class="recent-activity-list" id="recentActivityList">
+                <div class="empty-state">Loading recent activity...</div>
+              </div>
+            </div>
+
+            <div class="section-card quick-actions-card">
+              <div class="section-card-header">
+                <div class="section-card-title">Quick Workflows</div>
+                <span class="status-pill-small">Actions</span>
+              </div>
+              <div class="quick-actions-grid" id="quickActionsGrid">
+                <button class="quick-action-btn" id="btnQuickScan" type="button">
+                  <div class="qa-text">
+                    <span class="qa-title">Scan Duplicates</span>
+                    <span class="qa-desc">Detect duplicates across objects</span>
+                  </div>
+                </button>
+
+                <button class="quick-action-btn" id="btnQuickMerge" type="button">
+                  <div class="qa-text">
+                    <span class="qa-title">Open Merge Wizard</span>
+                    <span class="qa-desc">5-step safe record merge</span>
+                  </div>
+                </button>
+
+                <button class="quick-action-btn" id="btnQuickFix" type="button">
+                  <div class="qa-text">
+                    <span class="qa-title">Fix Quality Issues</span>
+                    <span class="qa-desc">Apply phone &amp; email cleanups</span>
+                  </div>
+                </button>
+
+                <button class="quick-action-btn" id="btnQuickAudit" type="button">
+                  <div class="qa-text">
+                    <span class="qa-title">View Audit History</span>
+                    <span class="qa-desc">Explore transaction logs</span>
+                  </div>
+                </button>
+
+                <button class="quick-action-btn" id="btnQuickExport" type="button">
+                  <div class="qa-text">
+                    <span class="qa-title">Export CSV</span>
+                    <span class="qa-desc">Download RFC 4180 audit trail</span>
+                  </div>
+                </button>
+
+                <button class="quick-action-btn" id="btnQuickSync" type="button">
+                  <div class="qa-text">
+                    <span class="qa-title">Sync to Salesforce</span>
+                    <span class="qa-desc">Push audit logs to active org</span>
+                  </div>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ======================================================== -->
+        <!-- VIEW 2: DUPLICATE MANAGEMENT                             -->
+        <!-- ======================================================== -->
+        <section id="duplicatesView" class="view-panel hidden">
+          <!-- Hidden Compatibility Elements for Mock IDs -->
+          <div id="mockModeContainer" class="hidden" style="display:none !important;" aria-hidden="true">
+            <button id="modeMockBtn" type="button" style="display:none !important;"></button>
+            <button id="modeLiveBtn" type="button" style="display:none !important;"></button>
+            <select id="objectSelect"><option value="Account">Account</option></select>
+            <select id="regionSelect"><option value="US">US</option></select>
+            <input type="checkbox" id="enforceExplicitCheck">
+            <button id="scanBtn"><span id="scanBtnText">Scan</span></button>
+            <span id="totalRecordsVal">0</span>
+            <span id="dupClustersVal">0</span>
+            <span id="qualityIssuesVal">0</span>
+            <span id="dupTabCount">0</span>
+            <span id="qualityTabCount">0</span>
+            <div id="duplicateList"></div>
+          </div>
+
+          <!-- PRIMARY CONTAINER: SALESFORCE LIVE MODE -->
+          <div id="liveModeContainer">
+            <!-- Live Auth Notice / Guard -->
+            <div id="liveAuthNotice" class="live-notice-card warning hidden">
+              <span><strong>Salesforce Disconnected:</strong> Please connect to your Developer Org in Settings before fetching live records.</span>
+            </div>
+
+            <!-- Live Query Bar -->
+            <section class="scan-bar">
+              <div class="scan-controls-grid">
+                <div class="form-group object-search-container">
+                  <label for="liveObjectSearchInput">Salesforce Object</label>
+                  <div class="input-action-group">
+                    <input type="text" id="liveObjectSearchInput" placeholder="Search standard or custom objects by label or API name..." autocomplete="off" value="Account" />
+                    <input type="hidden" id="liveObjectSelectedValue" value="Account" />
+                    <button id="liveObjectRefreshBtn" type="button" class="btn btn-secondary btn-control-align" title="Refresh Object Metadata from Salesforce">Refresh</button>
+                  </div>
+                  <div id="liveObjectDropdown" class="object-dropdown hidden"></div>
+                </div>
+
+                <div class="form-group">
+                  <label for="liveRegionSelect">Default Phone Region</label>
+                  <div class="region-control-row">
+                    <select id="liveRegionSelect">
+                      <option value="US" selected>United States / Canada (+1)</option>
+                      <option value="GB">United Kingdom (+44)</option>
+                      <option value="IN">India (+91)</option>
+                    </select>
+                    <label class="checkbox-label" style="white-space:nowrap;">
+                      <input type="checkbox" id="liveEnforceExplicitCheck">
+                      Enforce Explicit '+'
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Dynamic Eligible Business Field Selection -->
+              <div class="field-selector-card" id="liveFieldSelectionBox">
+                <div class="field-selector-header">
+                  <div class="field-selector-heading">
+                    <span class="field-selector-title">Duplicate Detection Fields</span>
+                    <span id="liveFieldSelectionStatus" class="scope-summary-pill">All eligible fields (default)</span>
+                  </div>
+                  <div class="field-selector-actions">
+                    <button id="selectAllMatchFieldsBtn" type="button" class="btn btn-xs btn-secondary">Select All</button>
+                    <button id="clearMatchFieldsBtn" type="button" class="btn btn-xs btn-secondary">Clear (Use All)</button>
+                  </div>
+                </div>
+                <div class="field-selector-toolbar">
+                  <input type="text" id="liveFieldFilterInput" placeholder="Search fields by label or API name (e.g. Email, Product Name, Quantity__c)..." autocomplete="off" />
+                </div>
+                <div id="liveFieldChecklist" class="field-checklist-grid">
+                  <span class="field-checklist-empty">Select a Salesforce object to load eligible business fields.</span>
+                </div>
+              </div>
+
+              <div class="live-button-row">
+                <button id="fetchLiveRecordsBtn" class="btn btn-primary btn-action-eq">
+                  <span id="fetchLiveBtnText">Fetch Live Records</span>
+                </button>
+                <button id="runDuplicateDetectionBtn" type="button" class="btn btn-secondary btn-action-eq">
+                  <span>Detect Duplicates</span>
+                </button>
+                <button id="refreshLiveRecordsBtn" class="btn btn-secondary btn-action-eq">
+                  <span>Refresh Dataset</span>
+                </button>
+              </div>
+              <div id="liveQueryFeedback" class="oauth-feedback hidden"></div>
+              <!-- Scalable Background Scan & API Usage Panel -->
+              <div id="scanJobProgressPanel" class="scan-job-panel hidden" aria-live="polite">
+                <div class="scan-job-header">
+                  <div class="scan-job-title-row">
+                    <span class="scan-job-heading">Duplicate Scan Engine</span>
+                    <span id="scanJobStateBadge" class="scan-state-badge state-running">QUEUED</span>
+                    <span id="scanJobStrategyBadge" class="scan-strategy-pill">AUTO</span>
+                  </div>
+                  <div class="scan-job-actions">
+                    <button id="resumeScanJobBtn" type="button" class="btn btn-primary btn-xs hidden">Resume Scan</button>
+                    <button id="cancelScanJobBtn" type="button" class="btn btn-secondary btn-xs hidden">Cancel Scan</button>
+                  </div>
+                </div>
+                <div id="scanPausedLimitBanner" class="paused-limit-banner hidden"></div>
+                <div class="scan-progress-grid">
+                  <div class="scan-progress-item">
+                    <div class="scan-progress-meta">
+                      <span>Retrieval</span>
+                      <span id="scanRetrievalPct">0%</span>
+                    </div>
+                    <div class="scan-progress-track">
+                      <div id="scanRetrievalBar" class="scan-progress-fill" style="width:0%;"></div>
+                    </div>
+                  </div>
+                  <div class="scan-progress-item">
+                    <div class="scan-progress-meta">
+                      <span>Indexing &amp; Matching</span>
+                      <span id="scanProcessingPct">0%</span>
+                    </div>
+                    <div class="scan-progress-track">
+                      <div id="scanProcessingBar" class="scan-progress-fill fill-indigo" style="width:0%;"></div>
+                    </div>
+                  </div>
+                </div>
+                <div class="scan-counters-row">
+                  <span class="scan-counter-chip">Stage: <strong id="scanStageText">QUEUED</strong></span>
+                  <span class="scan-counter-chip">Retrieved: <strong id="scanCntRetrieved">0</strong></span>
+                  <span class="scan-counter-chip">Processed: <strong id="scanCntProcessed">0</strong></span>
+                  <span class="scan-counter-chip">Candidates: <strong id="scanCntCandidates">0</strong></span>
+                  <span class="scan-counter-chip">Groups: <strong id="scanCntGroups">0</strong></span>
+                  <span id="scanApiUsageBadge" class="scan-api-pill" title="Live Salesforce API usage tracking">API Usage: Checking...</span>
+                </div>
+              </div>
+            </section>
+
+            <!-- Live Metrics Bar (4 KPI Cards in 1 Desktop Row) -->
+            <section class="metrics-grid metrics-grid-4" id="liveMetricsBar">
+              <div class="metric-card">
+                <span class="metric-val" id="liveTotalCountVal">0</span>
+                <span class="metric-lbl">Total Salesforce Records</span>
+              </div>
+              <div class="metric-card info">
+                <span class="metric-val" id="liveLoadedCountVal">0</span>
+                <span class="metric-lbl">Fetched Records</span>
+              </div>
+              <div class="metric-card warning">
+                <span class="metric-val" id="liveDupClustersVal">0</span>
+                <span class="metric-lbl">Duplicate Groups</span>
+              </div>
+              <div class="metric-card info">
+                <span class="metric-val" id="liveQualityIssuesVal">0</span>
+                <span class="metric-lbl">Quality Issues</span>
+              </div>
+            </section>
+
+            <!-- Live Navigation Tabs -->
+            <nav class="tab-nav" id="liveTabNav">
+              <button class="tab-btn active" data-live-tab="liveRecordsTab">Records (<span id="liveRecTabCount">0</span>)</button>
+              <button class="tab-btn" data-live-tab="liveDuplicatesTab">Duplicates (<span id="liveDupTabCount">0</span>)</button>
+              <button class="tab-btn" data-live-tab="liveQualityTab">Quality &amp; Diff (<span id="liveQualityTabCount">0</span>)</button>
+            </nav>
+
+            <!-- Live Tab 1: Paginated Records Table -->
+            <main class="tab-content active" id="liveRecordsTab" style="display:block;">
+              <div class="diff-header-action" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                <span class="live-tag-pill live-active">Active Salesforce Dataset</span>
+                <div class="pagination-controls" id="livePaginationBar">
+                  <label class="page-size-label" for="liveRecPageSizeSelect">Rows:</label>
+                  <select id="liveRecPageSizeSelect" class="page-size-select" title="Records per page">
+                    <option value="50" selected>50</option>
+                    <option value="100">100</option>
+                    <option value="200">200</option>
+                  </select>
+                  <button id="livePrevPageBtn" class="btn btn-secondary btn-xs" disabled>Prev</button>
+                  <span id="livePageIndicator" style="font-size:11px; font-weight:600; color:#475569;">Page 1 of 1</span>
+                  <button id="liveNextPageBtn" class="btn btn-secondary btn-xs" disabled>Next</button>
+                  <input id="livePageInput" type="number" min="1" value="1" class="page-jump-input" aria-label="Go to records page" />
+                  <button id="livePageGoBtn" type="button" class="btn btn-secondary btn-xs">Go</button>
+                </div>
+              </div>
+              <div id="liveRecordsTableContainer" class="table-container">
+                <div class="empty-state">Select an object and click "Fetch Live Records" to inspect real Salesforce records.</div>
+              </div>
+            </main>
+
+            <!-- Live Tab 2: Duplicate Clusters -->
+            <main class="tab-content" id="liveDuplicatesTab" style="display:none;">
+              <div class="diff-header-action dup-header-bar">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <span class="live-tag-pill live-active">Duplicate Decision &amp; Merge Workspace</span>
+                  <span id="clusterCountSummary" style="font-size:12px; color:#64748b; font-weight:500;"></span>
+                </div>
+                <div class="dup-toolbar-row" id="dupControlsToolbar">
+                  <select id="dupClassFilter" class="page-size-select" title="Filter by match tier">
+                    <option value="ALL" selected>All Match Tiers</option>
+                    <option value="CONFIRMED_DUPLICATE">Strong Rule Match</option>
+                    <option value="POSSIBLE_DUPLICATE">Possible Rule Match</option>
+                    <option value="REVIEW_REQUIRED">Review Required</option>
+                  </select>
+                  <select id="dupMinScoreFilter" class="page-size-select" title="Minimum match score">
+                    <option value="" selected>Any Score</option>
+                    <option value="85">Score 85+</option>
+                    <option value="70">Score 70+</option>
+                    <option value="50">Score 50+</option>
+                  </select>
+                  <select id="dupSortSelect" class="page-size-select" title="Sort duplicate groups">
+                    <option value="score_desc" selected>Score: High to Low</option>
+                    <option value="size_desc">Group Size: Largest</option>
+                    <option value="score_asc">Score: Low to High</option>
+                  </select>
+                  <div class="pagination-controls" id="dupPaginationBar">
+                    <label class="page-size-label" for="dupPageSizeSelect">Per page:</label>
+                    <select id="dupPageSizeSelect" class="page-size-select" title="Duplicate groups per page">
+                      <option value="50" selected>50</option>
+                      <option value="100">100</option>
+                      <option value="200">200</option>
+                    </select>
+                    <button id="dupPrevPageBtn" type="button" class="btn btn-secondary btn-xs" disabled>Prev</button>
+                    <span id="dupPageIndicator" style="font-size:11px; font-weight:600; color:#475569;">Page 1 of 1</span>
+                    <button id="dupNextPageBtn" type="button" class="btn btn-secondary btn-xs" disabled>Next</button>
+                    <input id="dupPageInput" type="number" min="1" value="1" class="page-jump-input" aria-label="Go to duplicate groups page" />
+                    <button id="dupPageGoBtn" type="button" class="btn btn-secondary btn-xs">Go</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Dedicated Enterprise Comparison & Merge Workspace -->
+              <div id="duplicateComparisonWorkspace" class="duplicate-workspace-card hidden"></div>
+
+              <!-- Cluster Cards List -->
+              <div id="liveDuplicateList" class="card-list">
+                <div class="empty-state">Fetch live records to detect duplicate clusters.</div>
+              </div>
+            </main>
+
+            <!-- Live Tab 3: Quality & Diff (Operational Proposals) -->
+            <main class="tab-content" id="liveQualityTab" style="display:none;">
+              <div class="diff-header-action">
+                <span class="live-tag-pill live-active">Operational Cleanup Proposals</span>
+              </div>
+              <div id="liveDiffTableContainer" class="table-container">
+                <div class="empty-state">Fetch live records to analyze quality issues.</div>
+              </div>
+            </main>
+          </div>
+        </section>
+
+        <!-- ======================================================== -->
+        <!-- VIEW 3: DATA QUALITY & CLEANSING                        -->
+        <!-- ======================================================== -->
+        <section id="qualityView" class="view-panel hidden">
+          <!-- Tab 2: Quality Issues & Before/After Diff -->
+          <div class="diff-header-action">
+            <label class="checkbox-label">
+              <input type="checkbox" id="selectAllDiffs"> Select All Cleanups
+            </label>
+            <button id="applyCleanupsBtn" class="btn btn-success" disabled>Apply Approved Cleanups (In-Memory)</button>
+          </div>
+          <main class="tab-content active" id="cleanupTab" style="display:block;">
+            <div id="diffTableContainer" class="table-container">
+              <div class="empty-state">No quality diffs generated yet. Run a scan from the Dashboard or Duplicates view.</div>
+            </div>
+          </main>
+        </section>
+
+        <!-- ======================================================== -->
+        <!-- VIEW 3B: PROPOSAL MANAGEMENT CENTER                      -->
+        <!-- ======================================================== -->
+        <section id="proposalsView" class="view-panel hidden">
+          <div class="view-header" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+            <div>
+              <h2 style="margin:0 0 4px 0; font-size:16px; color:#1e293b;">Proposal Management Center</h2>
+              <p class="section-desc" style="margin:0; font-size:12px; color:#64748b;">Review, approve, and execute approval-gated Data Quality and Merge proposals.</p>
+            </div>
+            <div style="display:flex; gap:8px;">
+              <button id="refreshProposalsBtn" class="btn btn-sm btn-secondary" type="button" title="Refresh proposal list">Refresh</button>
+              <button id="generateLiveProposalsBtn" class="btn btn-sm btn-primary" type="button" title="Generate proposals from active org">Generate Proposals</button>
+            </div>
+          </div>
+
+          <!-- Proposal KPI Summary Cards -->
+          <div class="kpi-grid" style="display:grid; grid-template-columns: repeat(5, 1fr); gap:10px; margin-bottom: 16px;">
+            <div class="kpi-card" style="background:#fff; border:1px solid #e2e8f0; border-radius:6px; padding:10px; text-align:center;">
+              <span class="kpi-label" style="font-size:11px; color:#64748b; display:block;">Total Proposals</span>
+              <span class="kpi-value" id="kpiTotalProposals" style="font-size:18px; font-weight:700; color:#1e293b;">0</span>
+            </div>
+            <div class="kpi-card" style="background:#fff; border:1px solid #e2e8f0; border-left: 3px solid #ff9800; border-radius:6px; padding:10px; text-align:center;">
+              <span class="kpi-label" style="font-size:11px; color:#64748b; display:block;">Pending Approval</span>
+              <span class="kpi-value" id="kpiPendingProposals" style="font-size:18px; font-weight:700; color: #ff9800;">0</span>
+            </div>
+            <div class="kpi-card" style="background:#fff; border:1px solid #e2e8f0; border-left: 3px solid #2196f3; border-radius:6px; padding:10px; text-align:center;">
+              <span class="kpi-label" style="font-size:11px; color:#64748b; display:block;">Approved</span>
+              <span class="kpi-value" id="kpiApprovedProposals" style="font-size:18px; font-weight:700; color: #2196f3;">0</span>
+            </div>
+            <div class="kpi-card" style="background:#fff; border:1px solid #e2e8f0; border-left: 3px solid #4caf50; border-radius:6px; padding:10px; text-align:center;">
+              <span class="kpi-label" style="font-size:11px; color:#64748b; display:block;">Executed</span>
+              <span class="kpi-value" id="kpiExecutedProposals" style="font-size:18px; font-weight:700; color: #4caf50;">0</span>
+            </div>
+            <div class="kpi-card" style="background:#fff; border:1px solid #e2e8f0; border-left: 3px solid #9e9e9e; border-radius:6px; padding:10px; text-align:center;">
+              <span class="kpi-label" style="font-size:11px; color:#64748b; display:block;">Closed / Rejected</span>
+              <span class="kpi-value" id="kpiClosedProposals" style="font-size:18px; font-weight:700; color:#64748b;">0</span>
+            </div>
+          </div>
+
+          <!-- Proposal Filter Toolbar -->
+          <div class="filter-toolbar" style="display:flex; gap:10px; margin-bottom:14px; background:#f8fafc; padding:10px; border-radius:6px; border:1px solid #e2e8f0; flex-wrap:wrap; align-items:center;">
+            <div class="filter-group" style="display:flex; align-items:center; gap:6px;">
+              <label for="proposalObjectFilter" style="font-size:11px; font-weight:600; color:#475569;">Object:</label>
+              <select id="proposalObjectFilter" class="form-select form-select-sm" style="font-size:11px; padding:4px 8px; border:1px solid #cbd5e1; border-radius:4px;">
+                <option value="ALL">All Objects</option>
+                <option value="Lead" selected>Lead</option>
+                <option value="Account">Account</option>
+                <option value="Contact">Contact</option>
+              </select>
+            </div>
+            <div class="filter-group" style="display:flex; align-items:center; gap:6px;">
+              <label for="proposalTypeFilter" style="font-size:11px; font-weight:600; color:#475569;">Type:</label>
+              <select id="proposalTypeFilter" class="form-select form-select-sm" style="font-size:11px; padding:4px 8px; border:1px solid #cbd5e1; border-radius:4px;">
+                <option value="ALL">All Types</option>
+                <option value="DUPLICATE_MERGE">Duplicate Merge</option>
+                <option value="BULK_CLEANUP">Data Cleanup</option>
+              </select>
+            </div>
+            <div class="filter-group" style="display:flex; align-items:center; gap:6px;">
+              <label for="proposalStatusFilter" style="font-size:11px; font-weight:600; color:#475569;">Status:</label>
+              <select id="proposalStatusFilter" class="form-select form-select-sm" style="font-size:11px; padding:4px 8px; border:1px solid #cbd5e1; border-radius:4px;">
+                <option value="ALL">All Statuses</option>
+                <option value="PENDING" selected>Pending Approval</option>
+                <option value="APPROVED">Approved</option>
+                <option value="EXECUTED">Executed</option>
+                <option value="REJECTED">Rejected</option>
+                <option value="EXPIRED">Expired</option>
+                <option value="FAILED">Failed</option>
+              </select>
+            </div>
+            <div class="filter-group" style="display:flex; align-items:center; gap:6px;">
+              <label for="proposalPriorityFilter" style="font-size:11px; font-weight:600; color:#475569;">Priority:</label>
+              <select id="proposalPriorityFilter" class="form-select form-select-sm" style="font-size:11px; padding:4px 8px; border:1px solid #cbd5e1; border-radius:4px;">
+                <option value="ALL">All Priorities</option>
+                <option value="HIGH">High</option>
+                <option value="MEDIUM">Medium</option>
+                <option value="LOW">Low</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- Proposal Cards List Container -->
+          <div id="proposalsListContainer" class="proposals-list" style="display:flex; flex-direction:column; gap:10px;">
+            <!-- Dynamic proposal cards -->
+          </div>
+
+          <!-- Empty State -->
+          <div id="proposalsEmptyState" class="empty-state hidden" style="text-align:center; padding:36px 16px; background:#fff; border:1px dashed #cbd5e1; border-radius:8px;">
+            <h4 style="margin:0 0 4px 0; font-size:14px; color:#1e293b;">No Proposals Found</h4>
+            <p style="color:#64748b; font-size:12px; margin:0 0 12px 0;">No proposals match the current filter criteria, or no proposals have been generated yet.</p>
+            <button id="emptyGenerateProposalsBtn" class="btn btn-sm btn-primary" type="button">Generate Proposals from Active Org</button>
+          </div>
+        </section>
+
+        <!-- ======================================================== -->
+        <!-- VIEW 3B: DATA RECOVERY & UNDO CENTER                     -->
+        <!-- ======================================================== -->
+        <section id="recoveryView" class="view-panel hidden">
+          <div class="view-header" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
+            <div>
+              <h2 style="margin:0; font-size:16px; font-weight:700; color:#0f172a;">Data Recovery &amp; Undo Center</h2>
+              <p style="margin:4px 0 0 0; font-size:12px; color:#64748b;">Local point-in-time snapshots, live Salesforce comparison, safe reversibility &amp; rollback auditing.</p>
+            </div>
+            <div style="display:flex; gap:8px;">
+              <button id="refreshSnapshotsBtn" class="btn btn-secondary btn-sm" type="button">Refresh Snapshots</button>
+            </div>
+          </div>
+
+          <!-- Top Grid: Snapshot Creator Card & Snapshots List Card -->
+          <div style="display:grid; grid-template-columns: 1fr 2fr; gap:16px; margin-bottom:20px;">
+            <!-- Snapshot Creator Card -->
+            <div class="card" style="padding:16px; background:#ffffff; border:1px solid #e2e8f0; border-radius:8px;">
+              <h3 style="margin:0 0 10px 0; font-size:14px; font-weight:600; color:#0f172a;">Create Point-in-Time Snapshot</h3>
+              <p style="font-size:11px; color:#64748b; margin-bottom:14px;">Captures current Salesforce record state locally before executing modifications.</p>
+              
+              <div style="margin-bottom:12px;">
+                <label style="display:block; font-size:11px; font-weight:600; color:#475569; margin-bottom:4px;">Target Salesforce Object</label>
+                <select id="snapshotSObjectType" class="form-control" style="width:100%; font-size:12px; padding:6px 10px; border:1px solid #cbd5e1; border-radius:6px;">
+                  <option value="Account">Account</option>
+                  <option value="Contact">Contact</option>
+                  <option value="Lead">Lead</option>
+                </select>
+              </div>
+
+              <div style="margin-bottom:16px;">
+                <label style="display:block; font-size:11px; font-weight:600; color:#475569; margin-bottom:4px;">Snapshot Name (Optional)</label>
+                <input type="text" id="snapshotNameInput" class="form-control" placeholder="e.g. Pre-Merge Safe Backup" style="width:100%; font-size:12px; padding:6px 10px; border:1px solid #cbd5e1; border-radius:6px;">
+              </div>
+
+              <button id="createSnapshotBtn" class="btn btn-primary" style="width:100%;" type="button">
+                Create Snapshot Now
+              </button>
+              <div id="createSnapshotFeedback" class="oauth-feedback hidden" style="margin-top:10px;"></div>
+            </div>
+
+            <!-- Snapshots Manager Card -->
+            <div class="card" style="padding:16px; background:#ffffff; border:1px solid #e2e8f0; border-radius:8px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+                <h3 style="margin:0; font-size:14px; font-weight:600; color:#0f172a; display:flex; align-items:center; gap:6px;">
+                  <span>Stored Point-in-Time Snapshots</span>
+                  <span id="snapshotCountBadge" class="badge" style="background:#f1f5f9; color:#475569; font-size:11px; padding:2px 8px; border-radius:10px;">0</span>
+                </h3>
+                <span style="font-size:11px; color:#64748b;">Isolated under <code>~/.salesforce-dqm/snapshots/{orgId}/</code></span>
+              </div>
+
+              <div class="table-container" style="max-height:220px; overflow-y:auto; border:1px solid #e2e8f0; border-radius:6px;">
+                <table class="table" style="width:100%; font-size:11px; border-collapse:collapse;" id="snapshotsTable">
+                  <thead>
+                    <tr style="background:#f8fafc; border-bottom:1px solid #e2e8f0; color:#475569; text-align:left;">
+                      <th style="padding:8px 10px;">Snapshot ID</th>
+                      <th style="padding:8px 10px;">Object</th>
+                      <th style="padding:8px 10px;">Name / Label</th>
+                      <th style="padding:8px 10px;">Created</th>
+                      <th style="padding:8px 10px; text-align:center;">Records</th>
+                      <th style="padding:8px 10px; text-align:right;">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="snapshotsTableBody">
+                    <tr><td colspan="6" style="text-align:center; padding:16px; color:#64748b;">No snapshots found for this organization. Create a snapshot to begin.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Comparison & Recovery Wizard Card -->
+          <div id="recoveryWizardCard" class="card hidden" style="padding:16px; background:#ffffff; border:1px solid #cbd5e1; border-radius:8px; margin-bottom:20px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; border-bottom:1px solid #e2e8f0; padding-bottom:8px;">
+              <div>
+                <h3 style="margin:0; font-size:15px; font-weight:700; color:#0f172a; display:flex; align-items:center; gap:8px;">
+                  <span>Live Salesforce Data Comparison</span>
+                  <span id="wizardSnapshotIdBadge" class="badge" style="background:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe; font-size:11px; padding:2px 8px; border-radius:4px;">SNAP-ID</span>
+                </h3>
+                <span style="font-size:11px; color:#64748b;">Comparing snapshot records against current live state in active org.</span>
+              </div>
+              <button id="closeWizardBtn" class="btn btn-xs btn-outline-secondary" type="button">Close Diff</button>
+            </div>
+
+            <!-- Comparison KPI Cards -->
+            <div class="metrics-grid" style="display:grid; grid-template-columns:repeat(5, 1fr); gap:10px; margin-bottom:16px;">
+              <div class="metric-card" style="padding:8px 12px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:6px; text-align:center;">
+                <span class="metric-val" id="compTotalRecords" style="font-size:18px; font-weight:700; color:#1e293b; display:block;">0</span>
+                <span class="metric-lbl" style="font-size:10px; color:#64748b; text-transform:uppercase;">Snapshot Records</span>
+              </div>
+              <div class="metric-card" style="padding:8px 12px; background:#f0fdf4; border:1px solid #bbf7d0; border-radius:6px; text-align:center;">
+                <span class="metric-val" id="compMatchingRecords" style="font-size:18px; font-weight:700; color:#15803d; display:block;">0</span>
+                <span class="metric-lbl" style="font-size:10px; color:#166534; text-transform:uppercase;">Matching Live</span>
+              </div>
+              <div class="metric-card" style="padding:8px 12px; background:#fffbeb; border:1px solid #fde68a; border-radius:6px; text-align:center;">
+                <span class="metric-val" id="compDiffRecords" style="font-size:18px; font-weight:700; color:#b45309; display:block;">0</span>
+                <span class="metric-lbl" style="font-size:10px; color:#92400e; text-transform:uppercase;">With Differences</span>
+              </div>
+              <div class="metric-card" style="padding:8px 12px; background:#fef2f2; border:1px solid #fecaca; border-radius:6px; text-align:center;">
+                <span class="metric-val" id="compClearedFields" style="font-size:18px; font-weight:700; color:#b91c1c; display:block;">0</span>
+                <span class="metric-lbl" style="font-size:10px; color:#991b1b; text-transform:uppercase;">Cleared Fields</span>
+              </div>
+              <div class="metric-card" style="padding:8px 12px; background:#f1f5f9; border:1px solid #cbd5e1; border-radius:6px; text-align:center;">
+                <span class="metric-val" id="compReadOnlyFields" style="font-size:18px; font-weight:700; color:#475569; display:block;">0</span>
+                <span class="metric-lbl" style="font-size:10px; color:#64748b; text-transform:uppercase;">Read-Only / Missing</span>
+              </div>
+            </div>
+
+            <!-- Diff Table Controls -->
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <div style="display:flex; gap:6px;">
+                <button id="selectAllEligibleBtn" class="btn btn-xs btn-outline-primary" type="button">Select All Eligible Fields</button>
+                <button id="deselectAllBtn" class="btn btn-xs btn-outline-secondary" type="button">Deselect All</button>
+              </div>
+              <span style="font-size:11px; color:#64748b;">System read-only fields (Id, CreatedDate, etc.) cannot be restored and are locked.</span>
+            </div>
+
+            <div class="table-container" style="max-height:280px; overflow-y:auto; border:1px solid #e2e8f0; border-radius:4px; margin-bottom:16px;">
+              <table class="table" style="width:100%; font-size:11px; border-collapse:collapse;" id="recoveryDiffTable">
+                <thead>
+                  <tr style="background:#f8fafc; border-bottom:1px solid #e2e8f0; color:#475569; text-align:left;">
+                    <th style="padding:8px; width:30px; text-align:center;">Restore</th>
+                    <th style="padding:8px;">Record Name (ID)</th>
+                    <th style="padding:8px;">Field</th>
+                    <th style="padding:8px; background:#f0fdf4; color:#166534;">Snapshot Value (Before)</th>
+                    <th style="padding:8px; background:#fff7ed; color:#9a3412;">Current Live Value</th>
+                    <th style="padding:8px; text-align:center;">Status</th>
+                    <th style="padding:8px;">Safety / Restriction Notes</th>
+                  </tr>
+                </thead>
+                <tbody id="recoveryDiffTableBody">
+                  <tr><td colspan="7" style="text-align:center; padding:16px; color:#94a3b8;">Select a snapshot and click "Compare with Live" to view differences.</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- Recovery Actions Bar -->
+            <div style="display:flex; justify-content:space-between; align-items:center; background:#f8fafc; padding:12px; border-radius:6px; border:1px solid #e2e8f0;">
+              <div>
+                <span id="selectedRestoreCountText" style="font-size:12px; font-weight:600; color:#1e293b;">0 fields selected for restoration</span>
+              </div>
+              <div style="display:flex; gap:8px;">
+                <button id="previewRecoveryBtn" class="btn btn-secondary btn-sm" type="button">
+                  Preview Recovery Plan
+                </button>
+                <button id="executeRecoveryBtn" class="btn btn-success btn-sm" style="font-weight:600;" type="button" disabled>
+                  Execute Recovery &amp; Restore
+                </button>
+              </div>
+            </div>
+            <div id="recoveryFeedback" class="oauth-feedback hidden" style="margin-top:10px;"></div>
+          </div>
+        </section>
+
+        <!-- ======================================================== -->
+        <!-- VIEW 4: MERGE HISTORY DASHBOARD                         -->
+        <!-- ======================================================== -->
+        <section id="mergeHistoryView" class="view-panel hidden">
+          <!-- Tab 3: Operational & Persistent Audit Log / Merge History Dashboard -->
+          <main class="tab-content active" id="auditTab" style="display:block;">
+            <!-- Dashboard Header & Storage Info -->
+            <div class="audit-action-bar">
+              <div>
+                <h4 style="margin:0 0 2px 0; font-size:13px; color:#1e293b;">Merge History &amp; Audit Reporting</h4>
+                <span class="audit-subtitle">Local Primary: <code>~/.salesforce-dqm/merge-audit-history.json</code> | Salesforce Audit Sync: <code>/services/apexrest/dqm/v1/audit</code></span>
+              </div>
+              <div style="display:flex; gap:6px;">
+                <button id="purgeAuditBtn" class="btn btn-outline-danger btn-sm" title="Purge records older than 30 days">Purge Expired</button>
+              </div>
+            </div>
+
+            <!-- 6 KPI Summary Cards Grid -->
+            <div class="dashboard-kpi-grid">
+              <div class="kpi-card kpi-total">
+                <span class="kpi-label">Total Transactions</span>
+                <span class="kpi-value" id="kpiTotalTx">0</span>
+              </div>
+              <div class="kpi-card kpi-success">
+                <span class="kpi-label">Successful Merges</span>
+                <span class="kpi-value" id="kpiSuccessTx">0</span>
+              </div>
+              <div class="kpi-card kpi-failed">
+                <span class="kpi-label">Failed Merges</span>
+                <span class="kpi-value" id="kpiFailedTx">0</span>
+              </div>
+              <div class="kpi-card kpi-partial">
+                <span class="kpi-label">Partially Completed</span>
+                <span class="kpi-value" id="kpiPartialTx">0</span>
+              </div>
+              <div class="kpi-card kpi-records">
+                <span class="kpi-label">Records Processed</span>
+                <span class="kpi-value" id="kpiRecordsProcessed">0</span>
+              </div>
+              <div class="kpi-card kpi-rate">
+                <span class="kpi-label">Success Rate</span>
+                <span class="kpi-value" id="kpiSuccessRate">0.0%</span>
+              </div>
+            </div>
+
+            <!-- Collapsible Analytics & Trend Visualization -->
+            <div class="analytics-card">
+              <div class="analytics-header">
+                <button id="analyticsToggleBtn" class="btn-toggle-analytics" type="button">
+                  <span id="analyticsToggleIcon">&#9662;</span>
+                  <strong>Analytics &amp; Trend Visualizations</strong>
+                </button>
+                <span style="font-size:10px; color:#64748b;">Live In-Memory Aggregations</span>
+              </div>
+              <div id="analyticsBody" class="analytics-body">
+                <!-- Status Distribution Meter -->
+                <div class="analytics-section">
+                  <div class="analytics-section-title">Outcome Distribution (Success vs Failure)</div>
+                  <div class="status-meter-bar" id="statusMeterBar">
+                    <div class="status-meter-seg seg-success" id="meterSegSuccess" style="width:0%" title="Success"></div>
+                    <div class="status-meter-seg seg-partial" id="meterSegPartial" style="width:0%" title="Partial"></div>
+                    <div class="status-meter-seg seg-failed" id="meterSegFailed" style="width:0%" title="Failed"></div>
+                  </div>
+                  <div class="meter-legend">
+                    <span class="legend-item"><span class="legend-dot dot-success"></span>Success: <strong id="meterLegendSuccess">0</strong></span>
+                    <span class="legend-item"><span class="legend-dot dot-partial"></span>Partial: <strong id="meterLegendPartial">0</strong></span>
+                    <span class="legend-item"><span class="legend-dot dot-failed"></span>Failed: <strong id="meterLegendFailed">0</strong></span>
+                  </div>
+                </div>
+
+                <!-- Volume by Day Bar Chart & By Object -->
+                <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px; margin-top:10px;">
+                  <div class="analytics-section">
+                    <div class="analytics-section-title">Daily Volume Trend</div>
+                    <div id="dailyVolumeChartContainer" class="svg-chart-container">
+                      <div class="chart-empty-state">No transaction volume</div>
+                    </div>
+                  </div>
+                  <div class="analytics-section">
+                    <div class="analytics-section-title">Distribution by SObject</div>
+                    <div id="objectDistributionContainer" class="object-badges-list">
+                      <span class="chart-empty-state">No object data</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Filter & Search Toolbar -->
+            <div class="audit-filter-toolbar">
+              <div class="filter-row">
+                <div class="filter-group search-group">
+                  <input type="text" id="txSearchInput" class="filter-input" placeholder="Search ID, Master record, User..." />
+                </div>
+                <div class="filter-group">
+                  <select id="txObjectFilter" class="filter-select">
+                    <option value="">All Objects</option>
+                    <option value="Account">Account</option>
+                    <option value="Contact">Contact</option>
+                    <option value="Lead">Lead</option>
+                    <option value="Opportunity">Opportunity</option>
+                  </select>
+                </div>
+                <div class="filter-group">
+                  <select id="txStatusFilter" class="filter-select">
+                    <option value="">All Statuses</option>
+                    <option value="SUCCESS">SUCCESS</option>
+                    <option value="FAILED">FAILED</option>
+                    <option value="PARTIAL">PARTIAL</option>
+                    <option value="IN_PROGRESS">IN_PROGRESS</option>
+                    <option value="DRAFT">DRAFT</option>
+                  </select>
+                </div>
+                <div class="filter-group">
+                  <select id="txSyncFilter" class="filter-select">
+                    <option value="">All Sync States</option>
+                    <option value="SYNCED">SYNCED</option>
+                    <option value="PENDING">PENDING</option>
+                    <option value="PENDING_RETRY">PENDING RETRY</option>
+                    <option value="FAILED">FAILED</option>
+                  </select>
+                </div>
+              </div>
+              <div class="filter-row" style="margin-top:6px;">
+                <div class="filter-group">
+                  <label for="txStartDate" class="filter-mini-label">Start:</label>
+                  <input type="date" id="txStartDate" class="filter-input-date" />
+                </div>
+                <div class="filter-group">
+                  <label for="txEndDate" class="filter-mini-label">End:</label>
+                  <input type="date" id="txEndDate" class="filter-input-date" />
+                </div>
+                <div class="filter-group">
+                  <select id="txSortSelect" class="filter-select">
+                    <option value="date_desc">Newest First</option>
+                    <option value="date_asc">Oldest First</option>
+                    <option value="duration_desc">Longest Duration</option>
+                    <option value="status">By Status</option>
+                  </select>
+                </div>
+                <div class="filter-group">
+                  <select id="txPageSizeSelect" class="filter-select">
+                    <option value="5">5 / page</option>
+                    <option value="10" selected>10 / page</option>
+                    <option value="20">20 / page</option>
+                    <option value="50">50 / page</option>
+                  </select>
+                </div>
+                <div class="filter-group filter-actions">
+                  <button id="txRefreshBtn" class="btn btn-primary btn-sm" type="button" title="Apply filter / refresh">Refresh</button>
+                  <button id="txClearFiltersBtn" class="btn btn-secondary btn-sm" type="button" title="Reset all filters">Clear</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Export CSV Toolbar -->
+            <div class="audit-export-bar">
+              <span style="font-size:11px; font-weight:600; color:#475569;">RFC 4180 Secure CSV Exports:</span>
+              <div style="display:flex; gap:6px;">
+                <button id="exportHistoryCsvBtn" class="btn btn-outline-primary btn-sm" type="button" title="Download filtered transaction history as CSV">Export History</button>
+                <button id="exportFieldAuditCsvBtn" class="btn btn-outline-primary btn-sm" type="button" title="Download field value changes as CSV">Export Field Changes</button>
+                <button id="exportRelatedRecordsCsvBtn" class="btn btn-outline-primary btn-sm" type="button" title="Download related record transfer audit as CSV">Export Related Audit</button>
+              </div>
+            </div>
+
+            <!-- Subnav Toggle: Persistent Merge Transactions vs Ephemeral Operational Logs -->
+            <div class="audit-subnav" style="display:flex; gap:8px; margin-bottom:8px;">
+              <button id="auditSubMergeBtn" class="btn btn-primary btn-sm" type="button">Merge Transactions (<span id="mergeTxTotalBadge">0</span>)</button>
+              <button id="auditSubLogsBtn" class="btn btn-secondary btn-sm" type="button">Operational Logs</button>
+            </div>
+
+            <!-- Table Container & Pagination -->
+            <div id="mergeTransactionsContainer" class="table-container">
+              <div class="empty-state">No merge transactions recorded yet.</div>
+            </div>
+
+            <div id="txPaginationBar" class="pagination-bar hidden">
+              <button id="txPrevPageBtn" class="btn btn-secondary btn-sm" type="button" disabled>&larr; Previous</button>
+              <span id="txPageIndicator" class="page-indicator">Page 1 of 1 (0 transactions)</span>
+              <button id="txNextPageBtn" class="btn btn-secondary btn-sm" type="button" disabled>Next &rarr;</button>
+            </div>
+          </main>
+        </section>
+
+        <!-- ======================================================== -->
+        <!-- VIEW 5: AUDIT LOGS & ROLLBACK                           -->
+        <!-- ======================================================== -->
+        <section id="auditLogsView" class="view-panel hidden">
+          <div class="audit-action-bar">
+            <div>
+              <h4 style="margin:0 0 2px 0; font-size:13px; color:#1e293b;">Operational Event Logs</h4>
+              <span class="audit-subtitle">In-memory append-only audit trail and compensation logs</span>
+            </div>
+          </div>
+          <div id="auditLogContainer" class="table-container">
+            <div class="empty-state">No audit logs recorded yet.</div>
+          </div>
+        </section>
+
+        <!-- ======================================================== -->
+        <!-- VIEW 6: REPORTS & RFC 4180 EXPORT                       -->
+        <!-- ======================================================== -->
+        <section id="reportsView" class="view-panel hidden">
+          <div class="dashboard-header-bar">
+            <div>
+              <h2 class="dashboard-title">Compliance Reports &amp; CSV Export</h2>
+              <p class="dashboard-subtitle">Download standardized RFC 4180 audit and field change records</p>
+            </div>
+          </div>
+
+          <div class="reports-grid">
+            <!-- Report Card 1 -->
+            <div class="report-card">
+              <div class="report-info">
+                <h3>Merge Transaction History</h3>
+                <p>Complete record of all merge operations, outcome status, affected records, duration, and approval trail.</p>
+                <div class="report-meta">Format: RFC 4180 CSV &bull; UTF-8 &bull; Injection Guarded</div>
+              </div>
+              <button class="btn btn-primary btn-sm" id="repExportHistoryBtn" type="button">Download History CSV</button>
+            </div>
+
+            <!-- Report Card 2 -->
+            <div class="report-card">
+              <div class="report-info">
+                <h3>Field Value Changes Audit</h3>
+                <p>Before-and-after record of every business field value selected, updated, or retained during merge.</p>
+                <div class="report-meta">Format: RFC 4180 CSV &bull; Line-level traceability</div>
+              </div>
+              <button class="btn btn-primary btn-sm" id="repExportFieldAuditBtn" type="button">Download Field Audit CSV</button>
+            </div>
+
+            <!-- Report Card 3 -->
+            <div class="report-card">
+              <div class="report-info">
+                <h3>Related Records Preserved</h3>
+                <p>Detailed log of related child records preserved and moved to the kept record.</p>
+                <div class="report-meta">Format: RFC 4180 CSV &bull; Foreign-key verification</div>
+              </div>
+              <button class="btn btn-primary btn-sm" id="repExportRelatedBtn" type="button">Download Reparenting CSV</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ======================================================== -->
+        <!-- VIEW 7: SETTINGS & SALESFORCE OAUTH                     -->
+        <!-- ======================================================== -->
+        <section id="settingsView" class="view-panel hidden">
+          <!-- Salesforce OAuth 2.0 PKCE Connection -->
+          <section class="oauth-section" id="oauthSection">
+            <div class="oauth-card">
+              <div class="oauth-header-row">
+                <div class="oauth-title-group">
+                  <strong>Salesforce Connection (OAuth 2.0 PKCE)</strong>
+                </div>
+                <span class="status-badge status-not-connected" id="oauthStatusBadge">Not Connected</span>
+              </div>
+
+              <!-- Safe connection details (Zero tokens/secrets) -->
+              <div id="oauthConnectedDetails" class="oauth-details hidden">
+                <div class="oauth-detail-row">
+                  <span class="detail-label">Environment:</span>
+                  <span class="detail-value" id="oauthEnvVal">Developer Edition Org</span>
+                </div>
+                <div class="oauth-detail-row">
+                  <span class="detail-label">Org ID:</span>
+                  <span class="detail-value" id="oauthOrgIdVal">-</span>
+                </div>
+                <div class="oauth-detail-row">
+                  <span class="detail-label">Instance URL:</span>
+                  <span class="detail-value" id="oauthInstanceVal">-</span>
+                </div>
+                <div class="oauth-detail-row">
+                  <span class="detail-label">REST API Verified:</span>
+                  <span class="detail-value" id="oauthApiVerVal">-</span>
+                </div>
+              </div>
+
+              <!-- OAuth Configuration Inputs (Collapsed when connected, expandable for Add Org) -->
+              <div id="oauthConfigGroup" class="oauth-config-group hidden">
+                <div style="font-weight:600; font-size:13px; color:#1e293b; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;">
+                  <span id="oauthConfigTitle">Connect Salesforce Organization</span>
+                  <button type="button" id="btnCancelAddOrg" class="btn btn-xs btn-outline-secondary hidden">Cancel</button>
+                </div>
+                <div class="form-row">
+                  <div class="form-group full-width">
+                    <label for="oauthEnvSelect">Salesforce Environment:</label>
+                    <select id="oauthEnvSelect">
+                      <option value="PRODUCTION" selected>Production / Dev Org (login.salesforce.com)</option>
+                      <option value="SANDBOX">Sandbox / Test (test.salesforce.com)</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-row">
+                  <div class="form-group full-width">
+                    <label for="oauthClientIdInput">Consumer Key (Client ID):</label>
+                    <input type="text" id="oauthClientIdInput" placeholder="Paste Connected App Consumer Key" spellcheck="false" autocomplete="off">
+                  </div>
+                </div>
+                <div class="oauth-helper-text">
+                  <span>Callback URL: <code>https://ikjppnacdcbkblmpnlaeaaofmnopgbjk.chromiumapp.org/</code></span>
+                </div>
+                <div style="margin-top:10px;">
+                  <button id="connectSfBtn" class="btn btn-primary">Connect Salesforce</button>
+                </div>
+              </div>
+
+              <div class="oauth-button-row" id="oauthActionsRow">
+                <button id="reconnectSfBtn" class="btn btn-warning hidden">Reconnect Salesforce</button>
+                <button id="btnToggleAddOrg" class="btn btn-outline-primary hidden">Connect Another Org</button>
+                <button id="disconnectSfBtn" class="btn btn-outline-danger hidden">Disconnect Salesforce</button>
+              </div>
+              <div id="oauthFeedback" class="oauth-feedback hidden"></div>
+            </div>
+          </section>
+
+          <!-- Multi-Org Management & Isolation Engine -->
+          <section class="section-card" id="multiOrgSection" style="margin-top:16px;">
+            <div class="section-card-header" style="display:flex; justify-content:space-between; align-items:center;">
+              <div class="section-card-title">
+                <span>Authorized Salesforce Organizations</span>
+              </div>
+              <span id="multiOrgModeBadge" class="badge-env badge-prod" style="font-size:11px; padding:2px 8px;">Single Org Mode</span>
+            </div>
+            <div style="padding:14px;">
+              <p style="margin:0 0 12px 0; font-size:12px; color:#475569;">
+                Manage connected Salesforce Production, Sandbox, and Developer Edition orgs. Each org is strictly isolated with separate OAuth tokens, metadata catalogs, proposal lifecycle gates, and caches.
+              </p>
+
+              <!-- Multi-Org List Container -->
+              <div id="authorizedOrgsList" class="authorized-orgs-list" style="display:flex; flex-direction:column; gap:8px;">
+                <div style="font-size:12px; color:#64748b; text-align:center; padding:12px;">Loading authorized orgs...</div>
+              </div>
+
+              <!-- Multi-Org Test Fixture Controls -->
+              <div style="display:none !important;" aria-hidden="true">
+                <button id="loadMockFixturesBtn" type="button" style="display:none !important;">Load Test Fixtures</button>
+                <button id="unloadMockFixturesBtn" type="button" style="display:none !important;">Unload Test Fixtures</button>
+              </div>
+              <div id="multiOrgFeedback" class="oauth-feedback hidden" style="margin-top:8px;"></div>
+            </div>
+          </section>
+
+          <!-- Windows Backend Service Lifecycle Controls -->
+          <section class="section-card" id="lifecycleSection" style="margin-top:16px;">
+            <div class="section-card-header" style="display:flex; justify-content:space-between; align-items:center;">
+              <div class="section-card-title">
+                <span>Local Backend Service (Windows)</span>
+              </div>
+              <span id="lifecycleStateBadge" class="status-badge status-not-connected">Checking...</span>
+            </div>
+            <div style="padding:14px; font-size:12px; color:#334155;">
+              <p style="margin:0 0 10px 0; color:#475569;">
+                Runs locally on <code>127.0.0.1:8080</code>. Continues running safely in the Windows System Tray even when Chrome closes.
+              </p>
+              <div style="display:flex; flex-wrap:wrap; gap:14px; margin-bottom:12px; font-size:11px; color:#475569;">
+                <span>Service State: <strong id="lifecycleStateText">Checking...</strong></span>
+                <span class="advanced-detail-inline hidden" id="lifecyclePidRow">Process PID: <strong id="lifecyclePidVal">-</strong></span>
+                <span>Tray Agent: <strong id="lifecycleTrayVal">Unknown</strong></span>
+              </div>
+              <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+                <button id="btnStartBackend" class="btn btn-primary btn-sm" type="button">Start Backend</button>
+                <button id="btnRestartBackend" class="btn btn-secondary btn-sm" type="button">Restart Backend</button>
+                <button id="btnStopBackend" class="btn btn-outline-danger btn-sm" type="button">Stop Backend</button>
+                <button id="btnRefreshLifecycle" class="btn btn-outline-secondary btn-sm" type="button">Refresh Status</button>
+              </div>
+              <label class="checkbox-label" style="font-size:12px; cursor:pointer; display:flex; align-items:center; gap:6px;">
+                <input type="checkbox" id="chkLoginStartup">
+                <span>Start DQM automatically at Windows login (background tray mode)</span>
+              </label>
+              <div id="lifecycleFeedback" class="oauth-feedback hidden" style="margin-top:8px;"></div>
+            </div>
+          </section>
+
+          <!-- Configurable Duplicate Matching Weights -->
+          <section class="section-card" id="matchingConfigSection" style="margin-top:16px;">
+            <div class="section-card-header" style="display:flex; justify-content:space-between; align-items:center;">
+              <div class="section-card-title">
+                <span>Duplicate Matching Weights &amp; Sensitivity</span>
+              </div>
+              <span class="badge-env badge-dev" style="font-size:11px; padding:2px 8px;">Rule Engine</span>
+            </div>
+            <div style="padding:14px; font-size:12px; color:#334155;">
+              <p style="margin:0 0 12px 0; color:#475569;">
+                Adjust how strongly matching business fields contribute to duplicate detection scores (0&ndash;100 points). Changes apply to new duplicate scans immediately.
+              </p>
+              <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap:10px; margin-bottom:12px;">
+                <div class="form-group">
+                  <label for="cfgNameWeight">Name Weight (pts)</label>
+                  <input type="number" id="cfgNameWeight" min="0" max="100" step="1" value="50">
+                </div>
+                <div class="form-group">
+                  <label for="cfgPhoneWeight">Phone Weight (pts)</label>
+                  <input type="number" id="cfgPhoneWeight" min="0" max="100" step="1" value="45">
+                </div>
+                <div class="form-group">
+                  <label for="cfgEmailWeight">Email Weight (pts)</label>
+                  <input type="number" id="cfgEmailWeight" min="0" max="100" step="1" value="45">
+                </div>
+                <div class="form-group">
+                  <label for="cfgDomainWeight">Website Domain Weight (pts)</label>
+                  <input type="number" id="cfgDomainWeight" min="0" max="100" step="1" value="20">
+                </div>
+                <div class="form-group">
+                  <label for="cfgAddressWeight">Address Similarity Weight (pts)</label>
+                  <input type="number" id="cfgAddressWeight" min="0" max="100" step="1" value="25">
+                </div>
+                <div class="form-group">
+                  <label for="cfgSecondaryWeight">Secondary Field Weight (pts)</label>
+                  <input type="number" id="cfgSecondaryWeight" min="0" max="100" step="1" value="25">
+                </div>
+                <div class="form-group">
+                  <label for="cfgLegalPenalty">Legal Suffix Conflict Penalty</label>
+                  <input type="number" id="cfgLegalPenalty" min="0" max="100" step="1" value="25">
+                </div>
+                <div class="form-group">
+                  <label for="cfgGeoPenalty">Location Conflict Penalty</label>
+                  <input type="number" id="cfgGeoPenalty" min="0" max="100" step="1" value="20">
+                </div>
+              </div>
+              <div style="display:flex; gap:8px;">
+                <button id="btnSaveMatchingConfig" class="btn btn-primary btn-sm" type="button">Save Matching Weights</button>
+                <button id="btnResetMatchingConfig" class="btn btn-outline-secondary btn-sm" type="button">Reset Defaults</button>
+              </div>
+              <div id="matchingConfigFeedback" class="oauth-feedback hidden" style="margin-top:8px;"></div>
+            </div>
+          </section>
+
+          <!-- Security & Backend Architecture Card -->
+          <div class="section-card" style="margin-top:16px;">
+            <div class="section-card-header">
+              <div class="section-card-title">
+                <span>Architecture &amp; Localhost Security</span>
+              </div>
+            </div>
+            <div style="padding:12px 14px; font-size:12px; color:#475569; line-height:1.6;">
+              <p style="margin:0 0 8px 0;"><strong>SEC-07 &amp; SEC-11 Loopback Isolation:</strong> All data quality operations and algorithms run on the local machine at <code>127.0.0.1:8080</code> bound exclusively to <code>localhost</code>.</p>
+              <p style="margin:0 0 8px 0;"><strong>Origin Verification:</strong> Protected by Chrome Extension Origin check (<code>chrome-extension://ikjppnacdcbkblmpnlaeaaofmnopgbjk</code>) and 256-bit cryptographically secure session tokens.</p>
+              <p style="margin:0;"><strong>Safety Guardrails:</strong> Live record deletion and destruction are strictly disabled (HTTP 403 Forbidden). Only authorized audit events are synchronized to Developer Org custom objects.</p>
+            </div>
+          </div>
+        </section>
+
+      </main>
+    </div>
+
+    <!-- Merge Safety 5-Screen Modal -->
+    <div id="mergeModal" class="modal-overlay hidden">
+      <div class="modal-content" style="max-width: 720px; width: 95%;">
+        <div class="modal-header" style="flex-direction: column; align-items: stretch; gap: 8px;">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <h3 id="modalTitle" style="margin:0;">Guided Duplicate Merge</h3>
+            <button id="closeModalBtn" class="close-btn">&times;</button>
+          </div>
+          <div id="wizardStepIndicator" class="wizard-step-indicator">
+            <span class="step-dot active" data-step="1">1. Review Duplicates</span>
+            <span class="step-connector"></span>
+            <span class="step-dot" data-step="2">2. Choose Master</span>
+            <span class="step-connector"></span>
+            <span class="step-dot" data-step="3">3. Field Values</span>
+            <span class="step-connector"></span>
+            <span class="step-dot" data-step="4">4. Merge Impact</span>
+            <span class="step-connector"></span>
+            <span class="step-dot" data-step="5">5. Confirm Merge</span>
+          </div>
+        </div>
+        <div class="modal-body" id="modalBody" style="max-height: 520px; overflow-y: auto;">
+          <!-- Dynamic Wizard Screen Content -->
+        </div>
+        <div class="modal-footer" id="modalFooter" style="display:flex; justify-content:space-between; align-items:center;">
+          <button id="prevStepBtn" class="btn btn-secondary hidden" type="button">&larr; Back</button>
+          <div style="display:flex; gap:8px; margin-left:auto;">
+            <button id="dismissModalBtn" class="btn btn-secondary" type="button">Cancel</button>
+            <button id="nextStepBtn" class="btn btn-primary" type="button">Continue &rarr;</button>
+            <button id="executeMergeBtn" class="btn btn-primary hidden" type="button" disabled>Confirm &amp; Merge</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Proposal Detail & Execution Modal -->
+    <div id="proposalDetailModal" class="modal-overlay hidden">
+      <div class="modal-content" style="max-width: 720px; width: 95%;">
+        <div class="modal-header" style="display:flex; justify-content:space-between; align-items:flex-start;">
+          <div>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <h3 id="propModalTitle" style="margin:0; font-size:15px; color:#1e293b;">Proposal Details</h3>
+              <span id="propModalStatusBadge" class="badge" style="background:#e0e7ff; color:#3730a3; padding:2px 8px; border-radius:12px; font-size:11px;">PROPOSED</span>
+              <span id="propModalPriorityBadge" class="badge" style="background:#fee2e2; color:#991b1b; padding:2px 8px; border-radius:12px; font-size:11px;">HIGH</span>
+            </div>
+            <div id="propModalSubtitle" style="font-size:12px; color:#64748b; margin-top:2px;"></div>
+          </div>
+          <button id="closePropModalBtn" class="close-btn">&times;</button>
+        </div>
+        <div class="modal-body" id="propModalBody" style="max-height: 520px; overflow-y: auto;">
+          <!-- Dynamic Proposal Content -->
+        </div>
+        <div class="modal-footer" style="display:flex; justify-content:space-between; align-items:center;">
+          <div style="display:flex; gap:8px;">
+            <button id="propModalRejectBtn" class="btn btn-outline-danger btn-sm" type="button">Reject Proposal</button>
+          </div>
+          <div style="display:flex; gap:8px;">
+            <button id="dismissPropModalBtn" class="btn btn-secondary btn-sm" type="button">Close</button>
+            <button id="propModalApproveBtn" class="btn btn-warning btn-sm" type="button">Approve Proposal</button>
+            <button id="propModalExecuteBtn" class="btn btn-primary btn-sm hidden" type="button">Execute Live in Salesforce</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Transaction Detail Modal -->
+    <div id="txDetailModal" class="modal-overlay hidden">
+      <div class="modal-content" style="max-width: 680px; width: 95%;">
+        <div class="modal-header">
+          <h3 id="txDetailTitle">Merge Transaction Audit Details</h3>
+          <button id="closeTxDetailBtn" class="close-btn">&times;</button>
+        </div>
+        <div class="modal-body" id="txDetailBody" style="max-height: 500px; overflow-y: auto;">
+          <!-- Dynamic Transaction Detail Content -->
+        </div>
+        <div class="modal-footer" style="display:flex; justify-content:space-between; align-items:center;">
+          <div style="display:flex; gap:6px;">
+            <button id="modalExportFieldAuditBtn" class="btn btn-outline-primary btn-sm" type="button" title="Export this transaction's field audit">Export Fields (CSV)</button>
+            <button id="modalExportRelatedBtn" class="btn btn-outline-primary btn-sm" type="button" title="Export this transaction's related records">Export Related (CSV)</button>
+            <button id="modalRetrySyncBtn" class="btn btn-warning btn-sm hidden" type="button" title="Resubmit audit payload to Salesforce Apex REST service">Retry Salesforce Sync</button>
+          </div>
+          <button id="dismissTxDetailBtn" class="btn btn-secondary" type="button">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Phase 2R: Snapshot Inspect Modal -->
+    <div id="snapshotInspectModal" class="modal-overlay hidden" style="position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.5); display:flex; align-items:center; justify-content:center; z-index:9999;">
+      <div class="modal-card" style="background:#ffffff; border-radius:8px; width:90%; max-width:680px; max-height:85vh; display:flex; flex-direction:column; overflow:hidden; box-shadow:0 10px 25px rgba(0,0,0,0.2);">
+        <div class="modal-header" style="padding:14px 18px; border-bottom:1px solid #e2e8f0; display:flex; justify-content:space-between; align-items:center;">
+          <h3 id="inspectModalTitle" style="margin:0; font-size:15px; font-weight:700; color:#0f172a;">Snapshot Inspection</h3>
+          <button id="closeInspectModalBtn" class="close-btn" type="button">&times;</button>
+        </div>
+        <div class="modal-body" style="padding:16px; overflow-y:auto; flex:1;">
+          <pre id="inspectModalContent" style="background:#f8fafc; border:1px solid #e2e8f0; padding:12px; border-radius:6px; font-size:11px; font-family:monospace; white-space:pre-wrap; max-height:450px; overflow-y:auto; margin:0;"></pre>
+        </div>
+        <div class="modal-footer" style="padding:12px 18px; border-top:1px solid #e2e8f0; display:flex; justify-content:flex-end;">
+          <button id="dismissInspectModalBtn" class="btn btn-secondary" type="button">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Reversal Preflight & Confirmation Modal (EXT-08) -->
+    <div id="reversalModal" class="modal-overlay hidden">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h3 id="reversalModalTitle">Compensating Action Preflight (Safety Check)</h3>
+          <button id="closeReversalModalBtn" class="close-btn">&times;</button>
+        </div>
+        <div class="modal-body" id="reversalModalBody">
+          <!-- Dynamic Preflight Status & Side Effect Warnings -->
+        </div>
+        <div class="modal-footer">
+          <button id="cancelReversalBtn" class="btn btn-secondary">Dismiss</button>
+          <button id="confirmReversalBtn" class="btn btn-outline-danger hidden">Confirm Reversal</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

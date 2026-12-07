@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Package xmlns="http://soap.sforce.com/2006/04/metadata">
+    <types>
+        <members>DQM_Merge_Transaction__c</members>
+        <members>DQM_Merge_Field_Change__c</members>
+        <members>DQM_Merge_Record_Detail__c</members>
+        <name>CustomObject</name>
+    </types>
+    <types>
+        <members>DqmAuditService</members>
+        <members>DqmAuditServiceTest</members>
+        <name>ApexClass</name>
+    </types>
+    <types>
+        <members>DQM_Audit_Writer</members>
+        <name>PermissionSet</name>
+    </types>
+    <version>60.0</version>
+</Package>

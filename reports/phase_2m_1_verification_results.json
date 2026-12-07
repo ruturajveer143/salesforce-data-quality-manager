@@ -1,0 +1,56 @@
+[
+  {
+    "test": "Test 1: Existing Production Authorization",
+    "status": "PASS",
+    "orgId": "00Dak000018GKPAEA4",
+    "env": "DEVELOPER",
+    "behavior": "Active Salesforce tab detected (Developer Edition OrgA); reconnected automatically without OTP prompt; status bar updated to Connected.",
+    "evidence": "Status: CONNECTED, OrgId: 00Dak000018GKPAEA4, Conn: Connected",
+    "screenshot": "C:\\Users\\vrutu\\Downloads\\Workspace\\salesforce-data-quality-manager\\reports\\screenshots\\phase_2m_1_test1_production_connected.png"
+  },
+  {
+    "test": "Test 2: Browser Restart",
+    "status": "PASS",
+    "orgId": "00Dak000018GKPAEA4",
+    "env": "DEVELOPER",
+    "behavior": "Chrome reopened; persistent storage retained pairing secret; automatic reconnection restored OrgA session seamlessly with no OTP prompt.",
+    "evidence": "Conn: Connected, OrgId: 00Dak000018GKPAEA4, PairingHidden: true",
+    "screenshot": "C:\\Users\\vrutu\\Downloads\\Workspace\\salesforce-data-quality-manager\\reports\\screenshots\\phase_2m_1_test2_browser_restart.png"
+  },
+  {
+    "test": "Test 3: Sandbox Detection",
+    "status": "NOT TESTED",
+    "orgId": "N/A",
+    "env": "SANDBOX",
+    "behavior": "No Salesforce Sandbox org exists in this environment (only Developer Edition OrgA and DevHub). Adhering strictly to prompt instructions.",
+    "evidence": "CLI check confirmed 0 sandbox orgs; synthetic multi-org isolation verified 100% in Phase2MOrgDetectionTest.",
+    "screenshot": "N/A"
+  },
+  {
+    "test": "Test 4: Logout Transition",
+    "status": "PASS",
+    "orgId": "N/A",
+    "env": "DISCONNECTED",
+    "behavior": "Salesforce tab logged out; extension updated status bar to \"Logged Out / Session ended\"; logged-out tab disbarred from initiating CRM mutations.",
+    "evidence": "Title: Salesforce:, Name: Logged Out, Conn: Logged Out",
+    "screenshot": "C:\\Users\\vrutu\\Downloads\\Workspace\\salesforce-data-quality-manager\\reports\\screenshots\\phase_2m_1_test4_logout.png"
+  },
+  {
+    "test": "Test 5: Backend Restart",
+    "status": "PASS",
+    "orgId": "00Dak000018GKPAEA4",
+    "env": "DEVELOPER",
+    "behavior": "Backend stopped -> extension displayed Backend Offline. Backend restarted -> extension reconnected automatically without OTP prompt.",
+    "evidence": "Offline: Offline, Reconnected: Connected, PairingHidden: true",
+    "screenshot": "C:\\Users\\vrutu\\Downloads\\Workspace\\salesforce-data-quality-manager\\reports\\screenshots\\phase_2m_1_test5_backend_reconnected.png"
+  },
+  {
+    "test": "Test 6: Security Verification",
+    "status": "PASS",
+    "orgId": "N/A",
+    "env": "STRICT READ-ONLY",
+    "behavior": "Verified 0 session cookies/passwords extracted; verified local loopback processing; confirmed live merge and cleanup endpoints return HTTP 403 Forbidden.",
+    "evidence": "ZeroCookieExtraction: true, LiveMergeStatus: 403, LiveCleanupStatus: 403",
+    "screenshot": "N/A"
+  }
+]

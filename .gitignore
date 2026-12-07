@@ -1,0 +1,53 @@
+
+# Salesforce authentication and local configuration
+.sf/
+.sfdx/
+.localdevserver/
+oauth-*.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Node.js
+node_modules/
+
+# Build output
+dist/
+build/
+target/
+
+# Local databases and user data
+*.db
+*.sqlite
+*.sqlite3
+user_data/
+workspace/
+cache/
+temp/
+tmp/
+
+# Logs
+*.log
+
+# Secrets and certificates
+*.pem
+*.key
+*.p12
+*.pkcs12
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+# Salesforce live data and exports
+# Salesforce live data and exports
+reports/downloads/
+reports/live_*.json
+reports/screenshots/
