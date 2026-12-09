@@ -23,7 +23,7 @@ async def get_system_health():
         active_auth = oauth_token_storage.get_active_authorization()
         if active_auth and active_auth.org_id:
             active_org_id = active_auth.org_id
-            environment = active_auth.environment or "DEVELOPER"
+            environment = active_auth.environment or "PRODUCTION"
     except Exception:
         pass
 

@@ -5,6 +5,37 @@ from app.matching.normalizers import PhoneNormalizer
 EMAIL_REGEX = re.compile(r"^[\w\.\+\-]+@[\w\-]+\.[a-zA-Z]{2,}$")
 
 
+def _resolve_mandatory_fields(
+    s_object_type: str,
+    describe_meta: Optional[Dict[str, Any]] = None,
+) -> tuple[str, ...]:
+    """
+    Returns mandatory quality-check fields applicable to the given sObject.
+    Non-CRM/custom objects that lack a Phone field are NOT falsely flagged for missing Phone.
+    """
+    if s_object_type == "Account":
+        candidates: tuple[str, ...] = ("Phone", "BillingCity")
+    elif s_object_type in ("Contact", "Lead"):
+        candidates = ("Phone",)
+    else:
+        candidates = ()
+
+    if isinstance(describe_meta, dict) and isinstance(describe_meta.get("fields"), list):
+        available = {str(f.get("name") or "") for f in describe_meta["fields"] if f.get("name")}
+        return tuple(c for c in candidates if c in available)
+
+    return candidates
+
+
+def _is_populated_quality_value(v: Any) -> bool:
+    """Treats numeric 0 and boolean False as populated values, not empty."""
+    if v is None:
+        return False
+    if isinstance(v, (bool, int, float)):
+        return True
+    return str(v).strip().lower() not in ("", "null", "none", "n/a", "-")
+
+
 class DataQualityEngine:
     @staticmethod
     def audit_quality_issues_counts(
@@ -12,6 +43,7 @@ class DataQualityEngine:
         s_object_type: str = "Account",
         default_region: str = "US",
         preview_cap: int = 2000,
+        describe_meta: Optional[Dict[str, Any]] = None,
     ) -> tuple:
         """
         Fast single-pass Data Quality audit that returns exact (total_issue_count, previews_up_to_cap)
@@ -19,7 +51,7 @@ class DataQualityEngine:
         """
         previews: List[Dict[str, Any]] = []
         total_count = 0
-        mandatory = ("Phone", "BillingCity") if s_object_type == "Account" else ("Phone",)
+        mandatory = _resolve_mandatory_fields(s_object_type, describe_meta)
         sobj_upper = s_object_type.upper()
         norm_e164 = PhoneNormalizer.normalize_e164
         clean_digits = PhoneNormalizer.clean_digits
@@ -152,10 +184,12 @@ class DataQualityEngine:
     def audit_quality_issues(
         records: List[Dict[str, Any]],
         s_object_type: str = "Account",
-        default_region: str = "US"
+        default_region: str = "US",
+        describe_meta: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         issues: List[Dict[str, Any]] = []
         issue_seq = 1
+        mandatory = _resolve_mandatory_fields(s_object_type, describe_meta)
 
         for r in records:
             r_id = str(r.get("Id", ""))
@@ -233,10 +267,9 @@ class DataQualityEngine:
                     issue_seq += 1
 
             # 3. Missing mandatory fields
-            mandatory = ["Phone", "BillingCity"] if s_object_type == "Account" else ["Phone"]
             for mf in mandatory:
                 v = r.get(mf)
-                if not v or str(v).strip().lower() in ("", "none", "null", "n/a", "-"):
+                if not _is_populated_quality_value(v):
                     issues.append({
                         "issueId": f"QI-{s_object_type.upper()}-{issue_seq:04d}",
                         "sObjectType": s_object_type,
@@ -293,7 +326,7 @@ class DataQualityEngine:
             for k, v in r.items():
                 if k.lower() not in SYSTEM_NON_BUSINESS_FIELDS:
                     total_fields += 1
-                    if v and str(v).strip().lower() not in ("", "null", "none", "n/a", "-"):
+                    if _is_populated_quality_value(v):
                         populated_fields += 1
 
         completeness_ratio = (populated_fields / total_fields) if total_fields > 0 else 1.0

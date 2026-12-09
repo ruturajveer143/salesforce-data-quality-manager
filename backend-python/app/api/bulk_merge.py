@@ -16,10 +16,10 @@ class CreateBulkJobPayload(BaseModel):
 
 
 class ApproveBulkJobPayload(BaseModel):
-    userConfirmed: bool = True
+    userConfirmed: Any = False
     approvedBy: Optional[str] = "ExtensionUser"
     notes: Optional[str] = None
-    executeImmediately: bool = True
+    executeImmediately: Any = False
 
 
 @router.get("/policies")
@@ -54,7 +54,13 @@ async def create_bulk_merge_job(payload: Optional[CreateBulkJobPayload] = Body(N
             content={"error": f"No duplicate clusters available for bulk merge on {s_obj}"}
         )
 
-    job = bulk_merge_orchestrator.create_job(org_id, s_obj, clusters, policy_name)
+    from app.salesforce.record_service import salesforce_record_service
+    describe_meta = None
+    try:
+        describe_meta = await salesforce_record_service.describe_object(s_obj)
+    except Exception:
+        describe_meta = None
+    job = bulk_merge_orchestrator.create_job(org_id, s_obj, clusters, policy_name, describe_meta=describe_meta)
 
     return {
         "jobId": job.job_id,
@@ -69,15 +75,44 @@ async def create_bulk_merge_job(payload: Optional[CreateBulkJobPayload] = Body(N
     }
 
 
+def _get_owned_bulk_job(job_id: str):
+    """Returns job ONLY if an active org is connected AND owns the job (fails closed when disconnected)."""
+    active = oauth_token_storage.get_active_authorization()
+    if not active or not active.org_id:
+        return None
+    job = bulk_merge_orchestrator.jobs.get(job_id)
+    if not job:
+        return None
+    if not job.org_id or job.org_id != active.org_id:
+        return None
+    return job
+
+
 @router.post("/jobs/{job_id}/approve")
 async def approve_bulk_merge_job(job_id: str, payload: Optional[ApproveBulkJobPayload] = Body(None)):
-    confirmed = payload.userConfirmed if payload else True
-    approved_by = payload.approvedBy if payload else "ExtensionUser"
-    notes = payload.notes if payload else None
-    exec_now = payload.executeImmediately if payload else True
+    active = oauth_token_storage.get_active_authorization()
+    if not active or not active.org_id:
+        return JSONResponse(status_code=401, content={"error": "Salesforce organization is not connected", "code": "NOT_CONNECTED"})
+    if active.is_mock:
+        return JSONResponse(status_code=403, content={"error": "Bulk merge approval is forbidden on mock org fixtures", "code": "MOCK_ORG_FORBIDDEN"})
+    if not _get_owned_bulk_job(job_id):
+        return JSONResponse(status_code=404, content={"error": f"Job {job_id} not found"})
+
+    confirmed = payload.userConfirmed if payload is not None else False
+    if confirmed is not True:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "error": "APPROVAL_REQUIRED: Explicit user confirmation (userConfirmed=true) is required to approve a bulk merge job.",
+                "code": "APPROVAL_REQUIRED",
+            },
+        )
+    approved_by = (payload.approvedBy or "ExtensionUser") if payload is not None else "ExtensionUser"
+    notes = payload.notes if payload is not None else None
+    exec_now = (payload.executeImmediately is True) if payload is not None else False
 
     try:
-        job = bulk_merge_orchestrator.approve_job(job_id, confirmed, approved_by, notes)
+        job = bulk_merge_orchestrator.approve_job(job_id, True, approved_by, notes)
     except KeyError:
         return JSONResponse(status_code=404, content={"error": f"Job {job_id} not found"})
     except PermissionError as pe:
@@ -102,16 +137,17 @@ async def approve_bulk_merge_job(job_id: str, payload: Optional[ApproveBulkJobPa
 @router.get("/jobs")
 async def list_bulk_jobs():
     active = oauth_token_storage.get_active_authorization()
-    org_id = active.org_id if active else None
-    jobs = list(bulk_merge_orchestrator.jobs.values())
-    if org_id:
-        jobs = [j for j in jobs if j.org_id == org_id]
+    if not active or not active.org_id:
+        return JSONResponse(status_code=401, content={"error": "Salesforce organization is not connected", "code": "NOT_CONNECTED"})
+    jobs = [j for j in bulk_merge_orchestrator.jobs.values() if j.org_id == active.org_id]
     return [job.to_dict() for job in jobs]
 
 
 @router.get("/jobs/{job_id}")
 async def get_bulk_job_status(job_id: str):
-    job = bulk_merge_orchestrator.jobs.get(job_id)
+    if not oauth_token_storage.get_active_authorization():
+        return JSONResponse(status_code=401, content={"error": "Salesforce organization is not connected", "code": "NOT_CONNECTED"})
+    job = _get_owned_bulk_job(job_id)
     if job:
         return job.to_dict()
     return JSONResponse(status_code=404, content={"error": f"Job {job_id} not found"})
@@ -119,6 +155,10 @@ async def get_bulk_job_status(job_id: str):
 
 @router.post("/jobs/{job_id}/pause")
 async def pause_bulk_job(job_id: str):
+    if not oauth_token_storage.get_active_authorization():
+        return JSONResponse(status_code=401, content={"error": "Salesforce organization is not connected", "code": "NOT_CONNECTED"})
+    if not _get_owned_bulk_job(job_id):
+        return JSONResponse(status_code=404, content={"error": f"Job {job_id} not found"})
     success = bulk_merge_orchestrator.pause_job(job_id)
     if success:
         return {"status": "PAUSE_REQUESTED", "jobId": job_id}
@@ -127,6 +167,13 @@ async def pause_bulk_job(job_id: str):
 
 @router.post("/jobs/{job_id}/resume")
 async def resume_bulk_job(job_id: str):
+    active = oauth_token_storage.get_active_authorization()
+    if not active:
+        return JSONResponse(status_code=401, content={"error": "Salesforce organization is not connected", "code": "NOT_CONNECTED"})
+    if active.is_mock:
+        return JSONResponse(status_code=403, content={"error": "Bulk merge execution is forbidden on mock org fixtures", "code": "MOCK_ORG_FORBIDDEN"})
+    if not _get_owned_bulk_job(job_id):
+        return JSONResponse(status_code=404, content={"error": f"Job {job_id} not found"})
     try:
         success = bulk_merge_orchestrator.start_job(job_id)
     except PermissionError as pe:
@@ -138,6 +185,10 @@ async def resume_bulk_job(job_id: str):
 
 @router.post("/jobs/{job_id}/cancel")
 async def cancel_bulk_job(job_id: str):
+    if not oauth_token_storage.get_active_authorization():
+        return JSONResponse(status_code=401, content={"error": "Salesforce organization is not connected", "code": "NOT_CONNECTED"})
+    if not _get_owned_bulk_job(job_id):
+        return JSONResponse(status_code=404, content={"error": f"Job {job_id} not found"})
     success = bulk_merge_orchestrator.cancel_job(job_id)
     if success:
         return {"status": "CANCELLED", "jobId": job_id}

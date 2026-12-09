@@ -228,7 +228,7 @@ async def _ensure_object_scanned(
         block_stats["eligibleMatchingFields"] = [f["name"] for f in eligible_fields] if eligible_fields else []
         block_stats["selectedFieldsUsed"] = selected_norm
 
-    issues = DataQualityEngine.audit_quality_issues(records, canonical, default_region)
+    issues = DataQualityEngine.audit_quality_issues(records, canonical, default_region, describe_meta=describe_meta)
 
     SCAN_CLUSTERS_CACHE[cache_key] = clusters
     SCAN_ISSUES_CACHE[cache_key] = issues
@@ -367,18 +367,37 @@ async def explain_duplicate_match(request: Request):
         describe_meta = None
 
     active = oauth_token_storage.get_active_authorization()
-    org_id = active.org_id if active else "DISCONNECTED"
-    cache_key = f"{org_id}:{canonical}"
+    if scan_id and not active:
+        return JSONResponse(
+            status_code=401,
+            content={"error": "Salesforce organization is not connected", "code": "NOT_CONNECTED"},
+        )
+    org_id = active.org_id if active else None
+    cache_key = f"{org_id}:{canonical}" if org_id else None
     cluster_conf = None
 
-    cached_clusters = SCAN_CLUSTERS_CACHE.get(cache_key) or []
-    matched_cluster = next((c for c in cached_clusters if cluster_id and c.get("clusterId") == cluster_id), None)
-    if matched_cluster is None and scan_id and cluster_id:
+    matched_cluster = None
+    if scan_id and cluster_id:
+        owned_job = _get_owned_scan_job(str(scan_id))
+        if not owned_job:
+            return JSONResponse(
+                status_code=404,
+                content={"error": f"Scan job '{scan_id}' not found", "code": "SCAN_JOB_NOT_FOUND"},
+            )
+        job_sobj = owned_job.get("sObjectType")
+        if job_sobj and salesforce_record_service.canonicalize_object(str(job_sobj)) != canonical:
+            return JSONResponse(
+                status_code=400,
+                content={"error": f"Scan job '{scan_id}' is for {job_sobj}, not {canonical}", "code": "SCAN_OBJECT_MISMATCH"},
+            )
         try:
             from app.scanning.job_manager import scan_job_manager
             matched_cluster = scan_job_manager.get_cluster(str(scan_id), str(cluster_id))
         except Exception:
             matched_cluster = None
+    elif cache_key and cluster_id:
+        cached_clusters = SCAN_CLUSTERS_CACHE.get(cache_key) or []
+        matched_cluster = next((c for c in cached_clusters if c.get("clusterId") == cluster_id), None)
     if matched_cluster:
         cluster_conf = matched_cluster.get("confidenceScore")
         rec_map = {r.get("Id"): r for r in matched_cluster.get("records", []) if r.get("Id")}
@@ -395,7 +414,7 @@ async def explain_duplicate_match(request: Request):
     selected_fields = normalize_selected_fields(body.get("selectedFields"))
     if selected_fields is None and matched_cluster and matched_cluster.get("selectedFieldsUsed"):
         selected_fields = normalize_selected_fields(matched_cluster.get("selectedFieldsUsed"))
-    elif selected_fields is None and SCAN_SELECTED_FIELDS_CACHE.get(cache_key):
+    elif selected_fields is None and cache_key and SCAN_SELECTED_FIELDS_CACHE.get(cache_key):
         selected_fields = normalize_selected_fields(SCAN_SELECTED_FIELDS_CACHE.get(cache_key))
 
     result, explanation = RapidIdentityMatcher.evaluate_detailed(
@@ -487,8 +506,9 @@ async def get_salesforce_api_usage():
 async def list_scan_jobs():
     from app.scanning.job_manager import scan_job_manager
     active = oauth_token_storage.get_active_authorization()
-    org_id = active.org_id if active else None
-    return {"jobs": scan_job_manager.list_jobs(org_id=org_id)}
+    if not active or not active.org_id:
+        return {"jobs": []}
+    return {"jobs": scan_job_manager.list_jobs(org_id=active.org_id)}
 
 
 @router.post("/api/scan/jobs")
@@ -510,7 +530,12 @@ async def create_scan_job(request: Request):
     max_records = int(body["maxRecords"]) if body.get("maxRecords") else None
 
     active = oauth_token_storage.get_active_authorization()
-    org_id = body.get("orgId") or (active.org_id if active else "DISCONNECTED")
+    if not active or not active.org_id:
+        return JSONResponse(
+            status_code=401,
+            content={"error": "Salesforce organization is not connected", "code": "NOT_CONNECTED"},
+        )
+    org_id = active.org_id
 
     try:
         job = scan_job_manager.start_job(
@@ -532,10 +557,24 @@ async def create_scan_job(request: Request):
         return JSONResponse(status_code=500, content={"error": str(exc)})
 
 
-@router.get("/api/scan/jobs/{scan_id}")
-async def get_scan_job_status(scan_id: str):
+def _get_owned_scan_job(scan_id: str) -> Optional[Dict[str, Any]]:
+    """Enforces active-org isolation for background scan jobs (fails closed when disconnected)."""
+    active = oauth_token_storage.get_active_authorization()
+    if not active or not active.org_id:
+        return None
     from app.scanning.job_manager import scan_job_manager
     job = scan_job_manager.get_job(scan_id)
+    if not job:
+        return None
+    job_org = job.get("orgId")
+    if not job_org or job_org == "DISCONNECTED" or job_org != active.org_id:
+        return None
+    return job
+
+
+@router.get("/api/scan/jobs/{scan_id}")
+async def get_scan_job_status(scan_id: str):
+    job = _get_owned_scan_job(scan_id)
     if not job:
         return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     return job
@@ -544,6 +583,8 @@ async def get_scan_job_status(scan_id: str):
 @router.post("/api/scan/jobs/{scan_id}/cancel")
 async def cancel_scan_job(scan_id: str):
     from app.scanning.job_manager import scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     job = await scan_job_manager.cancel_job(scan_id)
     if not job:
         return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
@@ -554,6 +595,8 @@ async def cancel_scan_job(scan_id: str):
 async def resume_scan_job(scan_id: str, request: Request):
     from app.scanning.api_limit_guard import SalesforceLimitExceededError
     from app.scanning.job_manager import ScanJobConflictError, scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     try:
         body = await request.json()
     except Exception:
@@ -575,6 +618,8 @@ async def resume_scan_job(scan_id: str, request: Request):
 @router.delete("/api/scan/jobs/{scan_id}")
 async def cleanup_scan_job(scan_id: str):
     from app.scanning.job_manager import ScanJobConflictError, scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan workspace '{scan_id}' not found"})
     try:
         ok = scan_job_manager.cleanup_job(scan_id)
         if not ok:
@@ -594,6 +639,8 @@ async def get_scan_job_results(
     classification: Optional[str] = Query(None),
 ):
     from app.scanning.job_manager import scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     try:
         return scan_job_manager.get_results_page(
             scan_id=scan_id,
@@ -614,6 +661,8 @@ async def get_scan_job_records(
     page_size: int = Query(50, ge=1, le=200, alias="pageSize"),
 ):
     from app.scanning.job_manager import scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     try:
         return scan_job_manager.get_records_page(scan_id=scan_id, page=page, page_size=page_size)
     except FileNotFoundError:
@@ -623,6 +672,8 @@ async def get_scan_job_records(
 @router.get("/api/scan/jobs/{scan_id}/quality")
 async def get_scan_job_quality(scan_id: str):
     from app.scanning.job_manager import scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     try:
         return scan_job_manager.get_quality_previews(scan_id)
     except FileNotFoundError:
@@ -632,6 +683,8 @@ async def get_scan_job_quality(scan_id: str):
 @router.get("/api/scan/jobs/{scan_id}/stats")
 async def get_scan_job_stats(scan_id: str):
     from app.scanning.job_manager import scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     try:
         return scan_job_manager.get_stats(scan_id)
     except FileNotFoundError:

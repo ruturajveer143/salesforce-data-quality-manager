@@ -3,6 +3,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
+from xml.sax.saxutils import escape as xml_escape
 import httpx
 from app.matching.field_eligibility import (
     build_field_meta_map,
@@ -10,6 +11,14 @@ from app.matching.field_eligibility import (
     lookup_field_meta,
 )
 from app.matching.survivorship import FieldSurvivorshipEngine
+from app.salesforce.domain_util import (
+    SAFE_FIELD_RE,
+    SAFE_SF_ID_RE,
+    SAFE_SOBJECT_RE,
+    validate_field_name,
+    validate_sf_id,
+    validate_sobject_name,
+)
 from app.salesforce.oauth import salesforce_oauth_service
 from app.salesforce.record_service import (
     AUXILIARY_UNSUPPORTED_SUFFIXES,
@@ -175,7 +184,7 @@ class SalesforceSoapMergeClient:
         if not token:
             return top_candidates
 
-        id_list = ",".join(f"'{vid}'" for vid in secondary_record_ids if re.fullmatch(r"[A-Za-z0-9]{15,18}", str(vid or "")))
+        id_list = ",".join(f"'{vid}'" for vid in secondary_record_ids if SAFE_SF_ID_RE.fullmatch(str(vid or "")))
         if not id_list:
             return top_candidates
 
@@ -185,6 +194,8 @@ class SalesforceSoapMergeClient:
             for item in top_candidates:
                 child_obj = item["childSObjectType"]
                 field_name = item["fieldName"]
+                if not SAFE_SOBJECT_RE.fullmatch(child_obj) or not SAFE_FIELD_RE.fullmatch(field_name):
+                    continue
                 try:
                     soql = f"SELECT COUNT() FROM {child_obj} WHERE {field_name} IN ({id_list})"
                     r = await client.get(f"{clean_instance}/services/data/v60.0/query?q={quote(soql)}", headers=headers)
@@ -220,7 +231,7 @@ class SalesforceSoapMergeClient:
         Queries Salesforce /queryAll (including Recycle Bin) to determine exact live state
         (IsDeleted, MasterRecordId) for each record ID.
         """
-        canonical = self.record_service.canonicalize_object(s_object_type)
+        canonical = validate_sobject_name(self.record_service.canonicalize_object(s_object_type))
         active = self.token_storage.get_active_authorization()
         if not active or active.is_mock:
             raise PermissionError("Live Salesforce verification unavailable for disconnected or mock org")
@@ -229,7 +240,9 @@ class SalesforceSoapMergeClient:
         if not token:
             raise RuntimeError("Salesforce access token unavailable")
 
-        clean_ids = list(dict.fromkeys(rid.strip() for rid in record_ids if rid and rid.strip()))
+        clean_ids = list(dict.fromkeys(
+            validate_sf_id(rid, "recordIds[]") for rid in record_ids if rid and str(rid).strip()
+        ))
         if not clean_ids:
             return {}
 
@@ -254,11 +267,17 @@ class SalesforceSoapMergeClient:
         surviving_fields: Optional[Dict[str, Any]] = None,
         allow_mock: bool = False,
     ) -> Dict[str, Any]:
-        canonical = self.record_service.canonicalize_object(s_object_type)
-        if not master_record_id or not master_record_id.strip():
+        canonical = validate_sobject_name(self.record_service.canonicalize_object(s_object_type))
+        if not master_record_id or not str(master_record_id).strip():
             raise ValueError("masterRecordId cannot be null or empty")
         if not secondary_record_ids:
             raise ValueError("secondaryRecordIds must contain at least one duplicate record ID")
+        master_record_id = str(master_record_id).strip()
+        secondary_record_ids = [str(v).strip() for v in secondary_record_ids if v and str(v).strip()]
+        if not secondary_record_ids:
+            raise ValueError("secondaryRecordIds must contain at least one duplicate record ID")
+        if master_record_id in secondary_record_ids:
+            raise ValueError("masterRecordId cannot also appear in secondaryRecordIds")
 
         start_time = time.time()
         active = self.token_storage.get_active_authorization()
@@ -281,6 +300,10 @@ class SalesforceSoapMergeClient:
                 "executedAt": datetime.now(timezone.utc).isoformat(),
                 "message": f"[FIXTURE] Mock merge executed for {len(secondary_record_ids)} record(s) into {master_record_id}",
             }
+
+        # Strict 15/18-char Salesforce ID validation for all live SOAP/SOQL/REST operations
+        master_record_id = validate_sf_id(master_record_id, "masterRecordId")
+        secondary_record_ids = [validate_sf_id(vid, "secondaryRecordIds[]") for vid in secondary_record_ids]
 
         token = await self.oauth_service.ensure_valid_access_token()
         if not token or not active:
@@ -366,7 +389,12 @@ class SalesforceSoapMergeClient:
             while remaining_victims:
                 chunk = remaining_victims[:2]
                 tail = remaining_victims[2:]
-                victim_tags = "".join(f"<urn:recordToMergeIds>{vid}</urn:recordToMergeIds>\n" for vid in chunk)
+                safe_token = xml_escape(token)
+                safe_canonical = xml_escape(canonical)
+                safe_master = xml_escape(master_record_id)
+                victim_tags = "".join(
+                    f"<urn:recordToMergeIds>{xml_escape(vid)}</urn:recordToMergeIds>\n" for vid in chunk
+                )
 
                 soap_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"
@@ -374,15 +402,15 @@ class SalesforceSoapMergeClient:
                   xmlns:ens="urn:sobject.partner.soap.sforce.com">
     <soapenv:Header>
         <urn:SessionHeader>
-            <urn:sessionId>{token}</urn:sessionId>
+            <urn:sessionId>{safe_token}</urn:sessionId>
         </urn:SessionHeader>
     </soapenv:Header>
     <soapenv:Body>
         <urn:merge>
             <urn:request>
                 <urn:masterRecord>
-                    <ens:type>{canonical}</ens:type>
-                    <ens:Id>{master_record_id}</ens:Id>
+                    <ens:type>{safe_canonical}</ens:type>
+                    <ens:Id>{safe_master}</ens:Id>
                 </urn:masterRecord>
                 {victim_tags}
             </urn:request>
@@ -493,32 +521,78 @@ class SalesforceSoapMergeClient:
                             remaining_victims=list(secondary_record_ids),
                         )
 
-            # Reparent eligible child lookup records referencing secondary IDs
+            # Reparent eligible non-cascade-delete child lookup records referencing secondary IDs
+            canonical = validate_sobject_name(canonical)
+            master_record_id = validate_sf_id(master_record_id, "masterRecordId")
+            secondary_record_ids = [validate_sf_id(vid, "secondaryRecordIds[]") for vid in secondary_record_ids]
             child_rels = (desc_meta or {}).get("childRelationships", []) or []
-            id_list = ",".join(f"'{vid}'" for vid in secondary_record_ids if vid)
+            id_list = ",".join(f"'{vid}'" for vid in secondary_record_ids)
             if id_list:
-                for cr in child_rels[:20]:
+                # Filter eligible non-cascade, non-auxiliary child relationships with NO arbitrary [:20] cap
+                for cr in child_rels:
                     child_obj = str(cr.get("childSObject") or "")
                     field_name = str(cr.get("field") or "")
                     if not child_obj or not field_name or cr.get("deprecatedAndHidden"):
                         continue
+                    if cr.get("cascadeDelete"):
+                        # Never attempt blind reparenting on cascade-delete / master-detail children
+                        continue
                     if any(child_obj.endswith(sfx) for sfx in AUXILIARY_UNSUPPORTED_SUFFIXES):
                         continue
-                    try:
-                        q_url = f"{instance_url}/services/data/v60.0/query?q={quote(f'SELECT Id FROM {child_obj} WHERE {field_name} IN ({id_list}) LIMIT 200')}"
-                        qr = await client.get(q_url, headers=headers)
+                    if not SAFE_SOBJECT_RE.fullmatch(child_obj) or not SAFE_FIELD_RE.fullmatch(field_name):
+                        continue
+
+                    next_url: Optional[str] = (
+                        f"{instance_url}/services/data/v60.0/query?q="
+                        f"{quote(f'SELECT Id FROM {child_obj} WHERE {field_name} IN ({id_list})')}"
+                    )
+                    pages_seen = 0
+                    while next_url and pages_seen < 50:
+                        pages_seen += 1
+                        qr = await client.get(next_url, headers=headers)
                         if qr.status_code != 200:
-                            continue
-                        for child_rec in qr.json().get("records", []):
+                            # Never proceed to DELETE duplicate records if ANY child relationship
+                            # query fails (including HTTP 403 insufficient privileges).
+                            raise MergeExecutionError(
+                                f"Aborting duplicate deletion: failed querying child relationship "
+                                f"{child_obj}.{field_name} (HTTP {qr.status_code}): {qr.text[:300]}",
+                                remaining_victims=list(secondary_record_ids),
+                                status_code=qr.status_code,
+                            )
+                        q_data = qr.json()
+                        for child_rec in q_data.get("records", []):
                             cid = child_rec.get("Id")
-                            if not cid:
+                            if not cid or not SAFE_SF_ID_RE.fullmatch(str(cid)):
                                 continue
                             up_url = f"{instance_url}/services/data/v60.0/sobjects/{child_obj}/{cid}"
                             ur = await client.patch(up_url, json={field_name: master_record_id}, headers=headers)
                             if ur.status_code in (200, 204):
                                 reparented_count += 1
-                    except Exception:
-                        continue
+                            else:
+                                raise MergeExecutionError(
+                                    f"Aborting duplicate deletion: failed reparenting child {child_obj} ({cid}) "
+                                    f"via {field_name} (HTTP {ur.status_code}): {ur.text}",
+                                    remaining_victims=list(secondary_record_ids),
+                                    status_code=ur.status_code,
+                                )
+                        if not q_data.get("done", True):
+                            raw_next = q_data.get("nextRecordsUrl")
+                            if isinstance(raw_next, str) and raw_next.startswith("/services/data/"):
+                                next_url = f"{instance_url}{raw_next}"
+                            else:
+                                raise MergeExecutionError(
+                                    f"Aborting duplicate deletion: incomplete child query response for "
+                                    f"{child_obj}.{field_name} (done=false with invalid nextRecordsUrl {raw_next!r}).",
+                                    remaining_victims=list(secondary_record_ids),
+                                )
+                        else:
+                            next_url = None
+                    if next_url is not None:
+                        raise MergeExecutionError(
+                            f"Aborting duplicate deletion: child relationship {child_obj}.{field_name} exceeded "
+                            f"safe pagination limit during reparenting.",
+                            remaining_victims=list(secondary_record_ids),
+                        )
 
             for vid in secondary_record_ids:
                 del_url = f"{instance_url}/services/data/v60.0/sobjects/{canonical}/{vid}"

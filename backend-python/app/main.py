@@ -32,11 +32,14 @@ async def lifespan(app_instance: FastAPI):
     yield
 
 
+_enable_docs = os.environ.get("DQM_ENABLE_DOCS", "").strip().lower() in ("1", "true", "yes")
+
 app = FastAPI(
     title="DigiCloud Salesforce Data Quality Manager",
     version="1.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url="/docs" if _enable_docs else None,
+    redoc_url="/redoc" if _enable_docs else None,
+    openapi_url="/openapi.json" if _enable_docs else None,
     lifespan=lifespan,
 )
 

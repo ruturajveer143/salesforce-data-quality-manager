@@ -130,8 +130,19 @@ def worker_index_chunk(
         )
         feature_list.append(pack_compact_feature_record(ext))
         pre = ext.get("_pre")
-        raw_tag_src = (pre[0] if (pre is not None and ext["name"][0]) else (pre[4] if pre is not None else "")) or NameStemmer.strip_legal_and_geo(ext["name"][0] or ext["company"][0] or "")
-        raw_tag = raw_tag_src[:12].encode("ascii", "ignore").ljust(12, b"\x00")
+        raw_tag_src = (
+            (pre[0] if (pre is not None and ext["name"][0]) else (pre[4] if pre is not None else ""))
+            or NameStemmer.strip_legal_and_geo(ext["name"][0] or ext["company"][0] or "")
+        ).strip().lower()
+        # Hierarchical keyed HMAC prefix tag (12 bytes): preserves mega-block locality with zero plaintext PII on disk
+        if raw_tag_src:
+            raw_tag = (
+                hash_key(f"t4:{raw_tag_src[:4]}")[:4]
+                + hash_key(f"t8:{raw_tag_src[:8]}")[:4]
+                + hash_key(f"t12:{raw_tag_src[:12]}")[:4]
+            )
+        else:
+            raw_tag = b"\x00" * 12
         for bkey in extract_keys(
             rec,
             bcfg,

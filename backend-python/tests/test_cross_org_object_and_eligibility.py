@@ -255,7 +255,7 @@ async def test_dynamic_cross_org_discovery_and_strict_metadata_isolation():
         oauth_token_storage.authorized_orgs.pop("00D_CROSS_ORG_B", None)
         salesforce_record_service.clear_cache(org_id="00D_CROSS_ORG_A")
         salesforce_record_service.clear_cache(org_id="00D_CROSS_ORG_B")
-        oauth_token_storage.set_active_org_id(orig_active or "00Dak000018GKPAEA4")
+        oauth_token_storage.set_active_org_id(orig_active or "00D000000000001AAA")
 
 
 @pytest.mark.anyio
@@ -338,7 +338,7 @@ async def test_custom_object_consolidation_reparents_children_and_filters_readon
     finally:
         oauth_token_storage.authorized_orgs.pop("00D_SANDBOX_CUST", None)
         salesforce_record_service.clear_cache(org_id="00D_SANDBOX_CUST")
-        oauth_token_storage.set_active_org_id(orig_active or "00Dak000018GKPAEA4")
+        oauth_token_storage.set_active_org_id(orig_active or "00D000000000001AAA")
 
 
 def test_audit_conversion_and_history_fields_excluded():
@@ -409,7 +409,7 @@ async def test_resolve_lookup_names_batches_soql_and_uses_nested_and_cache():
     finally:
         oauth_token_storage.authorized_orgs.pop("00D_LOOKUP_TEST", None)
         salesforce_record_service.clear_cache(org_id="00D_LOOKUP_TEST")
-        oauth_token_storage.set_active_org_id(orig_active or "00Dak000018GKPAEA4")
+        oauth_token_storage.set_active_org_id(orig_active or "00D000000000001AAA")
 
 
 def test_dynamic_pair_completeness_excludes_system_calculated_and_uses_describe_schema():
@@ -557,4 +557,4 @@ async def test_match_explain_reconciles_score_and_excludes_system_fields():
     finally:
         oauth_token_storage.authorized_orgs.pop("00D_EXPLAIN_TEST", None)
         salesforce_record_service.clear_cache(org_id="00D_EXPLAIN_TEST")
-        oauth_token_storage.set_active_org_id(orig_active or "00Dak000018GKPAEA4")
+        oauth_token_storage.set_active_org_id(orig_active or "00D000000000001AAA")

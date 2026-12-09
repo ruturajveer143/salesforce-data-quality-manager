@@ -51,7 +51,7 @@ if %ERRORLEVEL% EQU 0 exit /b 0
 if %ERRORLEVEL% EQU 2 exit /b 2
 
 echo Starting Salesforce Data Quality Manager in background...
-powershell -NoProfile -Command "Start-Process -FilePath '%APP_EXE%' -ArgumentList '--server-only' -WorkingDirectory '%INSTALL_DIR%' -WindowStyle Hidden"
+powershell -NoProfile -Command "Start-Process -FilePath $env:APP_EXE -ArgumentList '--server-only' -WorkingDirectory $env:INSTALL_DIR -WindowStyle Hidden"
 powershell -NoProfile -Command ^
   "for ($i=0; $i -lt 40; $i++) { try { $h = Invoke-RestMethod -Uri '%HEALTH_URL%' -TimeoutSec 1; if ($h.status -eq 'HEALTHY') { exit 0 } } catch {}; Start-Sleep -Milliseconds 750 }; exit 1"
 call :status
@@ -60,18 +60,22 @@ exit /b %ERRORLEVEL%
 :stop
 echo Sending graceful shutdown signal to backend...
 powershell -NoProfile -Command ^
-  "try { $s = Invoke-RestMethod -Uri '%SHUTDOWN_URL%' -Method Post -TimeoutSec 3; Write-Host 'Shutdown signal received: ' $s.message -ForegroundColor Green; for ($i=0; $i -lt 20; $i++) { try { Invoke-RestMethod -Uri '%HEALTH_URL%' -TimeoutSec 1 | Out-Null; Start-Sleep -Milliseconds 250 } catch { break } } } catch { Write-Host 'Backend is not running or already stopped.' -ForegroundColor Yellow; }; exit 0"
-exit /b 0
+  "$ks = if ($env:DQM_DIR) { Join-Path $env:DQM_DIR 'pairing-keystore.properties' } else { $env:KEYSTORE_FILE }; try { $hdrs = @{}; if ($ks -and (Test-Path -LiteralPath $ks)) { $m = Select-String -LiteralPath $ks -Pattern '^pairedClientSecret=(.+)$' | Select-Object -First 1; if ($m) { $hdrs['X-Local-Pairing-Key'] = $m.Matches[0].Groups[1].Value.Trim() } }; $s = Invoke-RestMethod -Uri $env:SHUTDOWN_URL -Method Post -Headers $hdrs -TimeoutSec 3; Write-Host 'Shutdown signal received: ' $s.message -ForegroundColor Green; for ($i=0; $i -lt 20; $i++) { try { Invoke-RestMethod -Uri $env:HEALTH_URL -TimeoutSec 1 | Out-Null; Start-Sleep -Milliseconds 250 } catch { break } }; exit 0 } catch { $code = 0; try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch {}; if ($code -eq 401 -or $code -eq 403) { Write-Host ('ERROR: Shutdown rejected (HTTP ' + $code + ') - missing or mismatched local pairing key in ' + $ks) -ForegroundColor Red; exit 1 }; Write-Host 'Backend is not running or already stopped.' -ForegroundColor Yellow; exit 0 }"
+exit /b %ERRORLEVEL%
 
 :restart
 call :stop
+if errorlevel 1 (
+  echo Aborting restart because graceful shutdown failed authentication.
+  exit /b %ERRORLEVEL%
+)
 ping 127.0.0.1 -n 2 >nul
 call :start
 exit /b %ERRORLEVEL%
 
 :tray
 echo Launching Windows System Tray manager...
-powershell -NoProfile -Command "Start-Process -FilePath '%APP_EXE%' -ArgumentList '--tray' -WorkingDirectory '%INSTALL_DIR%' -WindowStyle Hidden"
+powershell -NoProfile -Command "Start-Process -FilePath $env:APP_EXE -ArgumentList '--tray' -WorkingDirectory $env:INSTALL_DIR -WindowStyle Hidden"
 exit /b %ERRORLEVEL%
 
 :auth

@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import os
 import secrets
 from pathlib import Path
 from typing import Dict, Optional
@@ -58,6 +59,11 @@ class AuditSecretManager:
                 lines.append(f"key.v{v}={key_bytes.hex()}")
 
             self.secret_file_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            if os.name != "nt":
+                try:
+                    os.chmod(self.secret_file_path, 0o600)
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -69,7 +75,9 @@ class AuditSecretManager:
         key = self.versioned_keys.get(ver)
         if not key:
             ver = self.active_version
-            key = self.versioned_keys.get(ver, b"default_secret_key_padding_bytes")
+            key = self.versioned_keys.get(ver)
+        if not key:
+            raise RuntimeError("Audit HMAC keystore is not initialized; refusing to use an insecure fallback key.")
 
         h = hmac.new(key, record_id.strip().encode("utf-8"), hashlib.sha256)
         return f"v{ver}:{h.hexdigest()[:16]}"

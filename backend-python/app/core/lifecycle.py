@@ -397,6 +397,20 @@ def start_backend(timeout_seconds: float = 35.0) -> Dict[str, Any]:
     }
 
 
+def _read_local_control_key() -> str:
+    """Reads pairedClientSecret from the local pairing keystore for authenticated shutdown."""
+    try:
+        ks_path = settings.pairing_keystore_path
+        if ks_path.is_file():
+            for line in ks_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("pairedClientSecret="):
+                    return line.split("=", 1)[1].strip()
+    except Exception:
+        pass
+    return ""
+
+
 def stop_backend(timeout_seconds: float = 10.0) -> Dict[str, Any]:
     current = get_backend_status()
     if current["state"] == "Error":
@@ -408,15 +422,27 @@ def stop_backend(timeout_seconds: float = 10.0) -> Dict[str, Any]:
     if current["state"] == "Stopped" and not _is_dqm_pid_alive(tracked_pid):
         return {"ok": True, **current, "message": "Backend is already stopped"}
 
+    shutdown_warning: Optional[str] = None
     if probe_backend_port()[0] == "DQM_HEALTHY":
         try:
+            headers = {}
+            local_key = _read_local_control_key()
+            if local_key:
+                headers["X-Local-Pairing-Key"] = local_key
             req = urllib.request.Request(
                 f"http://{settings.HOST}:{settings.PORT}/api/system/shutdown",
                 data=b"",
+                headers=headers,
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=2.5) as _:
                 pass
+        except urllib.error.HTTPError as http_err:
+            if http_err.code in (401, 403):
+                shutdown_warning = (
+                    f"Graceful shutdown rejected with HTTP {http_err.code}: "
+                    "missing or mismatched local pairing key; falling back to verified PID termination."
+                )
         except Exception:
             pass
 
@@ -438,7 +464,10 @@ def stop_backend(timeout_seconds: float = 10.0) -> Dict[str, Any]:
         pass
 
     final_st = get_backend_status()
-    return {"ok": final_st["state"] == "Stopped", **final_st}
+    result = {"ok": final_st["state"] == "Stopped", **final_st}
+    if shutdown_warning:
+        result["warning"] = shutdown_warning
+    return result
 
 
 def restart_backend() -> Dict[str, Any]:

@@ -342,7 +342,9 @@ function isSalesforceUrl(url) {
   if (!url) return false;
   try {
     const parsed = new URL(url);
-    const h = parsed.hostname.toLowerCase();
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const h = parsed.hostname.toLowerCase().replace(/\.+$/, '');
     return h.endsWith('.salesforce.com') ||
            h.endsWith('.force.com') ||
            h.endsWith('.cloudforce.com') ||
@@ -352,6 +354,34 @@ function isSalesforceUrl(url) {
   }
 }
 
+function classifySalesforceHost(hostname) {
+  if (!hostname) return 'PRODUCTION';
+  const h = hostname.trim().toLowerCase().replace(/\.+$/, '');
+  const isSf =
+    h.endsWith('.salesforce.com') ||
+    h.endsWith('.force.com') ||
+    h.endsWith('.cloudforce.com') ||
+    h.endsWith('.salesforce-setup.com');
+  if (!isSf) return 'PRODUCTION';
+
+  // Evaluate SANDBOX/SCRATCH strictly BEFORE Developer Edition
+  if (
+    h === 'test.salesforce.com' ||
+    h.endsWith('.test.salesforce.com') ||
+    h.includes('.sandbox.') ||
+    h.includes('.scratch.') ||
+    h.includes('--') ||
+    /(?:^|\.)cs\d+\./i.test(h)
+  ) {
+    return 'SANDBOX';
+  }
+  // Authoritative Enhanced Domain segments only (never bare '-dev-ed' or 'trailblaze' substrings)
+  if (h.includes('.develop.') || h.includes('.trailblaze.')) {
+    return 'DEVELOPER';
+  }
+  return 'PRODUCTION';
+}
+
 function parseSalesforceUrlFallback(url) {
   const parsed = new URL(url);
   const hostname = parsed.hostname;
@@ -359,23 +389,21 @@ function parseSalesforceUrlFallback(url) {
   const pathname = parsed.pathname || '/';
   const search = parsed.search || '';
 
-  let environment = 'PRODUCTION';
-  if (h.includes('-dev-ed') || h.includes('.dev-ed.') || h.includes('.develop.') || h.includes('trailblaze')) {
-    environment = 'DEVELOPER';
-  } else if (h === 'test.salesforce.com' || h.includes('.sandbox.') || h.includes('--') || /^[a-z0-9-]+\.cs[0-9]+/i.test(h)) {
-    environment = 'SANDBOX';
-  }
+  const environment = parsed.protocol === 'https:' ? classifySalesforceHost(hostname) : 'PRODUCTION';
 
   let myDomain = null;
   if (h !== 'login.salesforce.com' && h !== 'test.salesforce.com') {
     const suffixes = [
       '.develop.my.salesforce-setup.com',
+      '.trailblaze.my.salesforce-setup.com',
       '.sandbox.my.salesforce-setup.com',
       '.scratch.my.salesforce-setup.com',
       '.develop.my.salesforce.com',
+      '.trailblaze.my.salesforce.com',
       '.sandbox.my.salesforce.com',
       '.scratch.my.salesforce.com',
       '.develop.lightning.force.com',
+      '.trailblaze.lightning.force.com',
       '.sandbox.lightning.force.com',
       '.scratch.lightning.force.com',
       '.my.salesforce-setup.com',
@@ -775,41 +803,68 @@ chrome.windows.onRemoved.addListener((closedWinId) => {
 // ---------------------------------------------------------------------------
 
 function isContentScript(sender) {
-  if (!sender) return false;
+  // Fail closed when sender metadata is missing
+  if (!sender) return true;
   if (!sender.tab) return false;
 
   const url = sender.url || (sender.tab && sender.tab.url) || '';
+  const extensionOrigin = 'chrome-extension://' + chrome.runtime.id;
   const extensionPrefix = chrome.runtime.getURL('');
-  const extensionIdPrefix = 'chrome-extension://' + chrome.runtime.id;
 
-  if (url.startsWith(extensionPrefix) || url.startsWith(extensionIdPrefix)) {
+  if (url.startsWith(extensionPrefix) || url.startsWith(extensionOrigin + '/')) {
     return false;
   }
-  if (sender.origin && sender.origin.startsWith(extensionIdPrefix)) {
+  if (sender.origin && sender.origin === extensionOrigin) {
     return false;
   }
   return true;
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (sender.id !== chrome.runtime.id) {
+  if (!sender || sender.id !== chrome.runtime.id) {
     sendResponse({ error: 'Unauthorized: External sender rejected' });
     return false;
   }
 
   if (message.type === 'OPEN_APP_WINDOW') {
+    if (isContentScript(sender)) {
+      sendResponse({ error: 'Forbidden: Content scripts cannot open app window' });
+      return false;
+    }
     openAppWindow().then(sendResponse);
     return true;
   }
 
   if (message.type === 'SF_ORG_DETECTED') {
+    const tabUrl = (sender.tab && sender.tab.url) || sender.url || '';
+    if (!tabUrl || !isSalesforceUrl(tabUrl)) {
+      sendResponse({ error: 'Forbidden: Sender tab is not an HTTPS Salesforce page' });
+      return false;
+    }
+    const authoritative = parseSalesforceUrlFallback(tabUrl);
+    const rawPayload = (message.payload && typeof message.payload === 'object') ? message.payload : {};
+    // Derive hostname, origin, environment, and myDomain strictly from sender.tab.url,
+    // and strip untrusted DOM detectedOrgId so page markup can never switch the active org.
+    const safePayload = {
+      ...rawPayload,
+      hostname: authoritative.hostname,
+      origin: authoritative.origin,
+      environment: authoritative.environment,
+      myDomain: authoritative.myDomain,
+      detectedOrgId: null
+    };
     const tabId = sender.tab ? sender.tab.id : null;
-    handleSalesforceOrgDetected(message.payload, tabId);
+    handleSalesforceOrgDetected(safePayload, tabId);
     sendResponse({ received: true });
     return true;
   }
 
   if (message.type === 'SF_OBJECT_DETECTED') {
+    const tabUrl = (sender.tab && sender.tab.url) || sender.url || '';
+    if (isContentScript(sender) && (!tabUrl || !isSalesforceUrl(tabUrl))) {
+      sendResponse({ error: 'Forbidden: Sender tab is not an HTTPS Salesforce page' });
+      return false;
+    }
     lastDetectedContext = message.payload;
     broadcastMessage('CONTEXT_UPDATED', lastDetectedContext);
     sendResponse({ received: true });
@@ -817,6 +872,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'GET_CONNECTION_SNAPSHOT') {
+    if (isContentScript(sender)) {
+      sendResponse({ error: 'Forbidden: Content scripts cannot read connection snapshot' });
+      return false;
+    }
     sendResponse({
       backend: backendConnectionState,
       salesforceTab: activeTabState,
@@ -827,16 +886,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'GET_ACTIVE_ORG_CONTEXT') {
+    if (isContentScript(sender)) {
+      sendResponse({ error: 'Forbidden: Content scripts cannot read active org context' });
+      return false;
+    }
     sendResponse(activeOrgContext);
     return true;
   }
 
   if (message.type === 'GET_CURRENT_CONTEXT') {
+    if (isContentScript(sender)) {
+      sendResponse({ error: 'Forbidden: Content scripts cannot read object context' });
+      return false;
+    }
     sendResponse(lastDetectedContext);
     return true;
   }
 
   if (message.type === 'SYNC_ACTIVE_ORG') {
+    if (isContentScript(sender)) {
+      sendResponse({ error: 'Forbidden: Content scripts cannot sync active org' });
+      return false;
+    }
     syncActiveOrgFromBackend()
       .then(() => sendResponse(activeOrgContext))
       .catch(err => sendResponse({ error: err.message }));
@@ -844,6 +915,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'GET_AUTHORIZED_ORGS') {
+    if (isContentScript(sender)) {
+      sendResponse({ error: 'Forbidden: Content scripts cannot list authorized orgs' });
+      return false;
+    }
     executeApiRequest('/api/oauth/orgs', { method: 'GET' })
       .then(sendResponse)
       .catch(err => sendResponse({ error: err.message }));
@@ -938,7 +1013,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendNativeLifecycleAction('START_BACKEND')
       .then(async (res) => {
         if (res && res.ok) {
-          backoffDelayMs = BACKOFF_MIN_MS;
+          discoveryRetryMs = BACKOFF_MIN_MS;
           await probeBackendHealth();
         } else {
           backendConnectionState = {
@@ -998,7 +1073,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendNativeLifecycleAction('RESTART_BACKEND')
       .then(async (res) => {
         if (res && res.ok) {
-          backoffDelayMs = BACKOFF_MIN_MS;
+          discoveryRetryMs = BACKOFF_MIN_MS;
           await probeBackendHealth();
         } else {
           backendConnectionState = {
@@ -1040,6 +1115,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'ENSURE_SESSION') {
+    if (isContentScript(sender)) {
+      sendResponse({ success: false, error: 'Forbidden: Content scripts cannot bootstrap sessions' });
+      return false;
+    }
     if (activeSessionToken && Date.now() < sessionExpiresAtMs - 10000) {
       sendResponse({
         success: true,
@@ -1082,6 +1161,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'GET_OAUTH_CONFIG') {
+    if (isContentScript(sender)) {
+      sendResponse({ error: 'Forbidden: Content scripts cannot read OAuth configuration' });
+      return false;
+    }
     executeApiRequest('/api/oauth/config', { method: 'GET' })
       .then(sendResponse)
       .catch(err => sendResponse({ error: err.message }));
@@ -1101,6 +1184,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'GET_OAUTH_STATUS') {
+    if (isContentScript(sender)) {
+      sendResponse({ error: 'Forbidden: Content scripts cannot read OAuth status' });
+      return false;
+    }
     executeApiRequest('/api/oauth/status', { method: 'GET' })
       .then(sendResponse)
       .catch(err => sendResponse({ error: err.message }));

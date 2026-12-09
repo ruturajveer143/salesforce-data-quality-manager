@@ -38,7 +38,21 @@ _SURV_SCHEMA_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
 
 def _get_survivorship_schema_plan(describe_meta: Optional[Dict[str, Any]], sobj_lower: str) -> Dict[str, Any]:
     fields_list = (describe_meta.get("fields") or []) if isinstance(describe_meta, dict) else []
-    ck = (id(describe_meta) if describe_meta is not None else 0, len(fields_list), sobj_lower)
+    # Content-based fingerprint key avoids stale hits from Python id() reuse after GC
+    fields_sig = tuple(
+        (
+            f.get("name"),
+            f.get("type"),
+            f.get("label"),
+            bool(f.get("updateable", True)),
+            bool(f.get("calculated", False)),
+            bool(f.get("autoNumber", False)),
+        )
+        for f in fields_list
+        if isinstance(f, dict) and f.get("name")
+    )
+    obj_name = str(describe_meta.get("name") or "") if isinstance(describe_meta, dict) else ""
+    ck = (obj_name, sobj_lower, fields_sig)
     cached = _SURV_SCHEMA_CACHE.get(ck)
     if cached is not None:
         return cached

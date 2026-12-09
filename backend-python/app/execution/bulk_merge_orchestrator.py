@@ -352,6 +352,7 @@ class BulkMergeOrchestrator:
         s_object_type: str,
         clusters: List[Dict[str, Any]],
         policy_name: str = "CONSERVATIVE_HIGH_CONFIDENCE",
+        describe_meta: Optional[Dict[str, Any]] = None,
     ) -> BulkMergeJob:
         policy = AVAILABLE_POLICIES.get(policy_name, AVAILABLE_POLICIES["CONSERVATIVE_HIGH_CONFIDENCE"])
         job_id = f"JOB-BULK-{hashlib.sha256(f'{org_id}_{s_object_type}_{time.time()}'.encode()).hexdigest()[:12]}"
@@ -368,7 +369,10 @@ class BulkMergeOrchestrator:
             master_id = c.get("suggestedMasterId")
             if not master_id:
                 master_id, _ = FieldSurvivorshipEngine.select_suggested_master(
-                    records, strategy=policy.master_selection_strategy
+                    records,
+                    strategy=policy.master_selection_strategy,
+                    describe_meta=describe_meta,
+                    s_object_type=s_object_type,
                 )
             victims = [r.get("Id") for r in records if r.get("Id") and r.get("Id") != master_id]
             if not victims:
@@ -378,6 +382,7 @@ class BulkMergeOrchestrator:
                 records,
                 master_id,
                 conflict_strategy=policy.conflict_strategy,
+                describe_meta=describe_meta,
             )
 
             item = BulkMergeItem(
@@ -399,15 +404,15 @@ class BulkMergeOrchestrator:
     def approve_job(
         self,
         job_id: str,
-        user_confirmed: bool = True,
+        user_confirmed: bool = False,
         approved_by: Optional[str] = None,
         notes: Optional[str] = None,
     ) -> BulkMergeJob:
         job = self.jobs.get(job_id)
         if not job:
             raise KeyError(f"Job {job_id} not found")
-        if not user_confirmed:
-            raise PermissionError("Explicit user confirmation is required to approve bulk merge job")
+        if user_confirmed is not True:
+            raise PermissionError("Explicit user confirmation (userConfirmed=true) is required to approve bulk merge job")
         if job.status in (BulkJobStatus.CANCELLED, BulkJobStatus.COMPLETED):
             raise ValueError(f"Job {job_id} in terminal state {job.status.value} cannot be approved")
 
@@ -652,6 +657,9 @@ class BulkMergeOrchestrator:
                 item.duration_ms = int((time.time() - t0) * 1000)
                 item.executed_at = datetime.now(timezone.utc).isoformat()
                 self._record_audit_outcome(job, item, "FAILED", item.error_message)
+                if preflight.get("fatal"):
+                    job.error_summary = preflight.get("reason")
+                    job._pause_requested = True
                 return
 
             item.merged_victim_ids = list(preflight.get("alreadyMerged", []))
@@ -666,6 +674,7 @@ class BulkMergeOrchestrator:
 
         # 3. Execute with transient retry & uncertain-outcome verification
         attempt = 0
+        fields_patch_pending = bool(item.surviving_fields)
         while True:
             item.status = "RETRYING" if attempt > 0 else "RUNNING"
             item.retry_count = attempt
@@ -676,9 +685,10 @@ class BulkMergeOrchestrator:
                     s_object_type=job.s_object_type,
                     master_record_id=item.master_record_id,
                     secondary_record_ids=victims_to_merge,
-                    surviving_fields=item.surviving_fields if attempt == 0 else None,
+                    surviving_fields=item.surviving_fields if fields_patch_pending else None,
                     allow_mock=False,
                 )
+                fields_patch_pending = False
 
                 newly_merged = merge_res.get("mergedRecordIds") or victims_to_merge
                 for vid in newly_merged:
@@ -706,6 +716,9 @@ class BulkMergeOrchestrator:
                 for vid in mee.merged_so_far:
                     if vid not in item.merged_victim_ids:
                         item.merged_victim_ids.append(vid)
+                # Preserve surviving_fields on retry only if failure happened during master PATCH (before SOAP merge)
+                if mee.merged_so_far or "SOAP merge" in str(mee):
+                    fields_patch_pending = False
 
                 if mee.is_uncertain:
                     # Must query Salesforce state BEFORE any retry!

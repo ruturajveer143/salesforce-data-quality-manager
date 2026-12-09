@@ -45,6 +45,7 @@ class MergeTransactionModel(Base):
             "isMock": self.is_mock,
             "salesforceSyncStatus": self.salesforce_sync_status,
             "remoteLogId": self.remote_log_id,
+            "salesforceRecordId": self.remote_log_id,
             "errorMessage": self.error_message,
             "durationMs": self.duration_ms,
             "createdAt": self.created_at,

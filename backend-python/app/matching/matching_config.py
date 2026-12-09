@@ -93,13 +93,21 @@ def update_matching_config(payload: Dict[str, Any]) -> Dict[str, int]:
     current = get_matching_config()
     merged = {**current, **(payload or {})}
     clean = sanitize_matching_config(merged)
+    path = _config_path()
+    mtime_ns = None
     try:
-        path = _config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
+        mtime_ns = path.stat().st_mtime_ns
     except Exception:
         pass
-    return clean
+    # Immediately refresh in-memory cache so subsequent scans never see stale weights
+    _CONFIG_CACHE["env"] = os.environ.get("DQM_DIR")
+    _CONFIG_CACHE["path"] = str(path)
+    _CONFIG_CACHE["mtime_ns"] = mtime_ns
+    _CONFIG_CACHE["checked_at"] = time.monotonic()
+    _CONFIG_CACHE["config"] = dict(clean)
+    return dict(clean)
 
 
 def reset_matching_config() -> Dict[str, int]:

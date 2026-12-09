@@ -1,6 +1,7 @@
 import base64
 import os
 import secrets
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,6 +9,20 @@ from typing import Dict, List, Optional
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from app.core.config import settings
 from app.salesforce.domain_util import SalesforceDomainUtil
+
+_DPAPI_KEY_PREFIX = "DPAPI1:"
+
+
+class OAuthKeystoreError(RuntimeError):
+    """Recoverable error raised when the OAuth master key cannot be read or protected safely."""
+
+
+def _restrict_secret_file(path: Path) -> None:
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
 
 
 class OrgAuthorization:
@@ -31,6 +46,8 @@ class OrgAuthorization:
         self.connected_since: str = datetime.now(timezone.utc).isoformat()
         self.last_connected_at: str = datetime.now(timezone.utc).isoformat()
         self.is_mock: bool = False
+        self.organization_type: str = ""
+        self.is_sandbox: Optional[bool] = None
         self.token_status: str = "VALID"
         self.last_oauth_error: Optional[str] = None
 
@@ -67,7 +84,10 @@ class OrgAuthorization:
             "verifiedApiVersion": self.verified_api_version,
             "isMock": self.is_mock,
             "isFixture": self.is_mock,
+            "organizationType": self.organization_type or None,
+            "isSandbox": self.is_sandbox,
             "isCurrent": is_current,
+            "isActive": is_current,
             "hasValidAccessToken": self.has_valid_access_token(),
             "hasRefreshToken": self.has_refresh_token(),
             "tokenStatus": "EXPIRED" if self.token_status == "EXPIRED" else ("CONNECTED" if (self.has_valid_access_token() or self.has_refresh_token()) else "DISCONNECTED"),
@@ -87,6 +107,8 @@ class OAuthTokenStorage:
         self.keystore_path = keystore_path or settings.oauth_keystore_path
         self.token_storage_path = token_storage_path or settings.oauth_tokens_path
         self.master_key: Optional[bytes] = None
+        self.keystore_error: Optional[str] = None
+        self.keystore_mode: str = "UNINITIALIZED"
         self.authorized_orgs: Dict[str, OrgAuthorization] = {}
         self.active_org_id: Optional[str] = None
 
@@ -94,34 +116,134 @@ class OAuthTokenStorage:
         self._load_stored_orgs()
 
     def _load_or_initialize_keystore(self) -> None:
-        try:
-            if self.keystore_path.is_file():
-                content = self.keystore_path.read_text(encoding="utf-8")
-                for line in content.splitlines():
-                    line = line.strip()
-                    if line.startswith("oauth.masterKey="):
-                        hex_key = line.split("=", 1)[1].strip()
-                        if len(hex_key) == 64:
-                            self.master_key = bytes.fromhex(hex_key)
-                            return
-        except Exception:
-            pass
+        """
+        Loads or initializes the 256-bit AES-GCM master key.
 
-        # Generate new 256-bit AES master key
-        self.master_key = secrets.token_bytes(32)
+        Safety invariants:
+        - Existing legacy 64-char hex keys are loaded as-is WITHOUT auto-migration to preserve
+          compatibility with the legacy Java rollback workflow.
+        - An existing keystore file is NEVER overwritten when DPAPI unprotection or parsing fails,
+          preserving encrypted refresh tokens intact and recording a recoverable keystore_error.
+        - On Windows (win32), new key creation NEVER silently falls back to plaintext hex if DPAPI
+          protection fails; it sets keystore_error and refuses to write an unprotected key.
+        """
+        self.master_key = None
+        self.keystore_error = None
+        self.keystore_mode = "UNINITIALIZED"
+
+        if self.keystore_path.exists():
+            try:
+                content = self.keystore_path.read_text(encoding="utf-8")
+            except Exception as exc:
+                self.keystore_mode = "ERROR"
+                self.keystore_error = (
+                    f"Unable to read existing OAuth keystore at {self.keystore_path}: {exc}. "
+                    "Existing keystore and encrypted refresh tokens were preserved."
+                )
+                return
+
+            raw_val: Optional[str] = None
+            for line in content.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("oauth.masterKey="):
+                    raw_val = stripped.split("=", 1)[1].strip()
+                    break
+
+            if raw_val is None or raw_val == "":
+                self.keystore_mode = "ERROR"
+                self.keystore_error = (
+                    "Existing OAuth keystore is missing an oauth.masterKey entry. "
+                    "Refusing to overwrite existing keystore to preserve saved refresh tokens."
+                )
+                return
+
+            if raw_val.startswith(_DPAPI_KEY_PREFIX):
+                if sys.platform != "win32":
+                    self.keystore_mode = "ERROR"
+                    self.keystore_error = (
+                        "Existing OAuth master key is sealed with Windows DPAPI and cannot be unsealed "
+                        "on this platform. Existing keystore and encrypted refresh tokens were preserved."
+                    )
+                    return
+                try:
+                    from app.scanning.dpapi_crypto import _dpapi_unprotect
+                    sealed = base64.b64decode(raw_val[len(_DPAPI_KEY_PREFIX):], validate=True)
+                    unsealed = _dpapi_unprotect(sealed)
+                    if len(unsealed) != 32:
+                        raise ValueError(f"Unexpected unsealed key length: {len(unsealed)} bytes")
+                    self.master_key = unsealed
+                    self.keystore_mode = "DPAPI"
+                    return
+                except Exception as exc:
+                    self.keystore_mode = "ERROR"
+                    self.keystore_error = (
+                        f"Failed to unseal Windows DPAPI OAuth master key ({exc}). "
+                        "Existing keystore and encrypted refresh tokens were preserved; ensure the backend "
+                        "runs under the original Windows user account or remove/rotate the keystore explicitly."
+                    )
+                    return
+
+            if len(raw_val) == 64:
+                try:
+                    # Preserve legacy 64-char plaintext hex as-is for Java rollback compatibility
+                    self.master_key = bytes.fromhex(raw_val)
+                    self.keystore_mode = "LEGACY_PLAINTEXT_HEX"
+                    return
+                except ValueError as exc:
+                    self.keystore_mode = "ERROR"
+                    self.keystore_error = (
+                        f"Existing OAuth master key contains invalid hex ({exc}). "
+                        "Refusing to overwrite existing keystore."
+                    )
+                    return
+
+            self.keystore_mode = "ERROR"
+            self.keystore_error = (
+                "Existing OAuth master key has an unrecognized format. "
+                "Refusing to overwrite existing keystore to preserve saved refresh tokens."
+            )
+            return
+
+        # No existing keystore file: generate a brand-new 256-bit AES master key
+        candidate_key = secrets.token_bytes(32)
+        if sys.platform == "win32":
+            try:
+                from app.scanning.dpapi_crypto import _dpapi_protect
+                sealed = _dpapi_protect(candidate_key, description="DQM OAuth Master Key")
+                serialized_key = _DPAPI_KEY_PREFIX + base64.b64encode(sealed).decode("ascii")
+                target_mode = "DPAPI"
+            except Exception as exc:
+                self.keystore_mode = "ERROR"
+                self.keystore_error = (
+                    f"Windows DPAPI protection failed while initializing OAuth master key ({exc}). "
+                    "Refusing to store an unprotected plaintext master key on Windows."
+                )
+                return
+        else:
+            serialized_key = candidate_key.hex()
+            target_mode = "LEGACY_PLAINTEXT_HEX"
+
         try:
             self.keystore_path.parent.mkdir(parents=True, exist_ok=True)
             lines = [
                 "# Salesforce DQM - OAuth AES-256-GCM Master Key",
-                f"oauth.masterKey={self.master_key.hex()}"
+                f"oauth.masterKey={serialized_key}"
             ]
             self.keystore_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        except Exception:
-            pass
+            _restrict_secret_file(self.keystore_path)
+            self.master_key = candidate_key
+            self.keystore_mode = target_mode
+        except Exception as exc:
+            self.keystore_mode = "ERROR"
+            self.keystore_error = f"Failed to persist new OAuth master key: {exc}"
 
     def encrypt(self, plaintext: str) -> Optional[str]:
-        if not plaintext or not self.master_key:
+        if not plaintext:
             return None
+        if self.keystore_error or not self.master_key:
+            raise OAuthKeystoreError(
+                self.keystore_error or "OAuth master key is unavailable; cannot encrypt refresh token."
+            )
         try:
             iv = secrets.token_bytes(12)
             aesgcm = AESGCM(self.master_key)
@@ -129,7 +251,7 @@ class OAuthTokenStorage:
             payload = iv + ciphertext
             return base64.b64encode(payload).decode("utf-8")
         except Exception as e:
-            raise RuntimeError(f"Failed to encrypt token data with AES-256-GCM: {e}")
+            raise OAuthKeystoreError(f"Failed to encrypt token data with AES-256-GCM: {e}") from e
 
     def decrypt(self, base64_payload: str) -> Optional[str]:
         if not base64_payload or not self.master_key:
@@ -169,22 +291,43 @@ class OAuthTokenStorage:
                 if len(parts) >= 3:
                     discovered_org_ids.add(parts[1])
 
+        stale_env_corrected = False
         for oid in discovered_org_ids:
             inst = props.get(f"org.{oid}.instanceUrl", "").replace("\\:", ":")
-            env = props.get(f"org.{oid}.environment") or SalesforceDomainUtil.classify_environment(inst)
-            auth = OrgAuthorization(oid, inst, env)
-            auth.org_name = props.get(f"org.{oid}.orgName", "").replace("\\:", ":")
-            auth.user_id = props.get(f"org.{oid}.userId", "")
-            auth.username = props.get(f"org.{oid}.username", "")
-            auth.encrypted_refresh_token = props.get(f"org.{oid}.refreshToken.encrypted", "")
-            auth.verified_api_version = props.get(f"org.{oid}.verifiedApiVersion", "v60.0")
-
+            org_type = props.get(f"org.{oid}.organizationType", "").replace("\\:", ":").strip()
+            raw_is_sb = props.get(f"org.{oid}.isSandbox", "").strip().lower()
+            is_sandbox: Optional[bool] = (
+                True if raw_is_sb == "true" else (False if raw_is_sb == "false" else None)
+            )
+            org_name = props.get(f"org.{oid}.orgName", "").replace("\\:", ":")
             is_mock = (
                 props.get(f"org.{oid}.isMock", "false").lower() == "true"
                 or oid.startswith("00D900000001SBOX")
                 or oid.startswith("00D800000002PROD")
-                or "[FIXTURE]" in auth.org_name
+                or "[FIXTURE]" in org_name
             )
+            persisted_env = (props.get(f"org.{oid}.environment") or "").strip().upper()
+            if is_mock:
+                env = persisted_env or SalesforceDomainUtil.classify_environment(inst)
+            else:
+                # Recompute environment on load so stale misclassified persisted values
+                # (e.g. a Production org saved as DEVELOPER) are corrected automatically.
+                env = SalesforceDomainUtil.resolve_authoritative_environment(
+                    inst,
+                    organization_type=org_type or None,
+                    is_sandbox=is_sandbox,
+                )
+                if persisted_env and persisted_env != env:
+                    stale_env_corrected = True
+
+            auth = OrgAuthorization(oid, inst, env)
+            auth.org_name = org_name
+            auth.organization_type = org_type
+            auth.is_sandbox = is_sandbox
+            auth.user_id = props.get(f"org.{oid}.userId", "")
+            auth.username = props.get(f"org.{oid}.username", "")
+            auth.encrypted_refresh_token = props.get(f"org.{oid}.refreshToken.encrypted", "")
+            auth.verified_api_version = props.get(f"org.{oid}.verifiedApiVersion", "v60.0")
             auth.is_mock = is_mock
 
             self.authorized_orgs[oid] = auth
@@ -206,6 +349,9 @@ class OAuthTokenStorage:
         elif self.authorized_orgs:
             self.active_org_id = next(iter(self.authorized_orgs))
 
+        if stale_env_corrected and not self.keystore_error:
+            self.persist_all_orgs_to_disk()
+
     def persist_all_orgs_to_disk(self) -> None:
         try:
             self.token_storage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -220,6 +366,10 @@ class OAuthTokenStorage:
                 lines.append(f"org.{oid}.orgName={auth.org_name}")
                 lines.append(f"org.{oid}.instanceUrl={auth.instance_url}")
                 lines.append(f"org.{oid}.environment={auth.environment}")
+                if auth.organization_type:
+                    lines.append(f"org.{oid}.organizationType={auth.organization_type}")
+                if auth.is_sandbox is not None:
+                    lines.append(f"org.{oid}.isSandbox={'true' if auth.is_sandbox else 'false'}")
                 lines.append(f"org.{oid}.myDomain={auth.my_domain}")
                 lines.append(f"org.{oid}.userId={auth.user_id}")
                 lines.append(f"org.{oid}.username={auth.username}")
@@ -238,6 +388,7 @@ class OAuthTokenStorage:
                 lines.append(f"oauth.refreshToken.encrypted={active.encrypted_refresh_token}")
 
             self.token_storage_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            _restrict_secret_file(self.token_storage_path)
         except Exception:
             pass
 
@@ -278,12 +429,21 @@ class OAuthTokenStorage:
         return None
 
     def find_matching_org(self, hostname: Optional[str], org_id: Optional[str]) -> Optional[OrgAuthorization]:
+        """
+        Matches strictly by verified browser tab hostname first so untrusted page DOM
+        attributes (detectedOrgId) can NEVER silently switch the active org to another tenant.
+        When both hostname and org_id are supplied, rejects conflicting org_id values.
+        """
+        clean_host = (hostname or "").strip()
+        if clean_host:
+            by_host = self.find_org_by_hostname(clean_host)
+            if not by_host:
+                return None
+            if org_id and not SalesforceDomainUtil.is_same_org(by_host.org_id, org_id):
+                return None
+            return by_host
         if org_id:
-            by_id = self.find_org_by_id(org_id)
-            if by_id:
-                return by_id
-        if hostname:
-            return self.find_org_by_hostname(hostname)
+            return self.find_org_by_id(org_id)
         return None
 
     def get_decrypted_refresh_token(self, org_id: Optional[str] = None) -> Optional[str]:

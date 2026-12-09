@@ -6,11 +6,16 @@ import secrets
 import time
 from pathlib import Path
 from typing import Dict, Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 import httpx
 from app.core.config import settings
-from app.salesforce.domain_util import SalesforceDomainUtil
-from app.salesforce.token_storage import OrgAuthorization, oauth_token_storage
+from app.salesforce.domain_util import (
+    SalesforceDomainUtil,
+    is_valid_salesforce_host,
+    validate_salesforce_instance_url,
+    validate_sf_id,
+)
+from app.salesforce.token_storage import OAuthKeystoreError, OrgAuthorization, oauth_token_storage
 
 
 class OAuthConfig:
@@ -59,6 +64,11 @@ class OAuthConfig:
                 f"oauth.scopes={self.scopes}"
             ]
             self.config_file_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            if os.name != "nt":
+                try:
+                    os.chmod(self.config_file_path, 0o600)
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -88,10 +98,23 @@ class PkceUtil:
 
 
 class SalesforceOAuthService:
+    TRANSACTION_TTL_SECONDS = 600  # 10-minute PKCE transaction expiry
+
     def __init__(self, config: Optional[OAuthConfig] = None, token_storage=None):
         self.config = config or OAuthConfig()
         self.token_storage = token_storage or oauth_token_storage
         self.pending_transactions: Dict[str, Dict] = {}
+
+    def _prune_expired_transactions(self, now: Optional[float] = None) -> None:
+        current = now if now is not None else time.time()
+        cutoff = current - self.TRANSACTION_TTL_SECONDS
+        expired = [
+            tx_id
+            for tx_id, data in self.pending_transactions.items()
+            if float(data.get("createdAt") or 0.0) < cutoff
+        ]
+        for tx_id in expired:
+            self.pending_transactions.pop(tx_id, None)
 
     def initiate_authorization(
         self,
@@ -99,6 +122,7 @@ class SalesforceOAuthService:
         client_id: Optional[str] = None,
         redirect_uri: Optional[str] = None
     ) -> Dict:
+        self._prune_expired_transactions()
         effective_client_id = client_id or self.config.client_id
         if not effective_client_id:
             raise ValueError("Salesforce Connected App Consumer Key (clientId) is required.")
@@ -134,11 +158,12 @@ class SalesforceOAuthService:
 
         auth_url = f"{self.config.get_authorize_url(effective_env)}?{urlencode(query_params)}"
 
+        # Keep PKCE codeVerifier strictly server-side; never expose it in API responses
         return {
             "transactionId": tx_id,
             "authorizationUrl": auth_url,
             "state": state,
-            "codeVerifier": verifier
+            "expiresInSeconds": self.TRANSACTION_TTL_SECONDS,
         }
 
     async def exchange_authorization_code(
@@ -148,19 +173,28 @@ class SalesforceOAuthService:
         code: str,
         redirect_uri: Optional[str] = None
     ) -> Dict:
+        now = time.time()
+        self._prune_expired_transactions(now)
         pending = self.pending_transactions.pop(transaction_id, None)
         if not pending:
             raise ValueError("Invalid or expired OAuth transaction. Please restart OAuth flow.")
 
+        if (now - float(pending.get("createdAt") or 0.0)) > self.TRANSACTION_TTL_SECONDS:
+            raise ValueError("Expired OAuth transaction. Please restart OAuth flow.")
+
         if not hmac.compare_digest(state, pending["state"]):
             raise ValueError("OAuth state mismatch. Security verification failed.")
+
+        expected_redirect = pending["redirectUri"]
+        if redirect_uri and redirect_uri.strip() != expected_redirect:
+            raise ValueError("OAuth redirect_uri mismatch with initiated transaction.")
 
         token_url = self.config.get_token_url(pending["environment"])
         payload = {
             "grant_type": "authorization_code",
             "code": code,
             "client_id": pending["clientId"],
-            "redirect_uri": redirect_uri or pending["redirectUri"],
+            "redirect_uri": expected_redirect,
             "code_verifier": pending["codeVerifier"]
         }
 
@@ -181,42 +215,101 @@ class SalesforceOAuthService:
 
         access_token = token_data.get("access_token")
         refresh_token = token_data.get("refresh_token")
-        instance_url = token_data.get("instance_url", "").rstrip("/")
-        id_url = token_data.get("id", "")
+        instance_url = validate_salesforce_instance_url(token_data.get("instance_url"))
+        id_url = str(token_data.get("id") or "").strip()
 
-        # Extract orgId and userId from id url: https://login.salesforce.com/id/{orgId}/{userId}
+        # Extract orgId and userId from verified HTTPS Salesforce id URL:
+        # https://login.salesforce.com/id/{orgId}/{userId}
         org_id = ""
         user_id = ""
         if id_url:
-            parts = id_url.rstrip("/").split("/")
+            parsed_id = urlparse(id_url)
+            if (parsed_id.scheme or "").lower() != "https" or not is_valid_salesforce_host(parsed_id.hostname):
+                raise ValueError("Untrusted Salesforce identity URL returned in OAuth token response.")
+            parts = parsed_id.path.rstrip("/").split("/")
             if len(parts) >= 2:
                 org_id = parts[-2]
                 user_id = parts[-1]
 
         if not org_id:
-            org_id = "00Dak000018GKPAEA4"  # Default fallback if id not present
+            raise RuntimeError(
+                "Salesforce OAuth token response did not include a valid Organization ID in the identity URL."
+            )
+        org_id = validate_sf_id(org_id, "orgId")
 
-        env = SalesforceDomainUtil.classify_environment(instance_url)
+        # Best-effort authoritative Organization metadata lookup (OrganizationType & IsSandbox)
+        org_name = ""
+        organization_type = ""
+        is_sandbox: Optional[bool] = None
+        if access_token:
+            org_meta = await self._fetch_authoritative_org_metadata(instance_url, access_token)
+            if org_meta:
+                org_name = str(org_meta.get("Name") or "").strip()
+                organization_type = str(org_meta.get("OrganizationType") or "").strip()
+                if "IsSandbox" in org_meta and org_meta["IsSandbox"] is not None:
+                    is_sandbox = bool(org_meta["IsSandbox"])
+
+        env = SalesforceDomainUtil.resolve_authoritative_environment(
+            instance_url,
+            organization_type=organization_type or None,
+            is_sandbox=is_sandbox,
+        )
         auth = OrgAuthorization(org_id, instance_url, env)
+        auth.org_name = org_name
+        auth.organization_type = organization_type
+        auth.is_sandbox = is_sandbox
         auth.user_id = user_id
         if refresh_token:
-            auth.encrypted_refresh_token = self.token_storage.encrypt(refresh_token)
+            # Raises recoverable OAuthKeystoreError if DPAPI keystore failed (never destroys existing keystore)
+            auth.encrypted_refresh_token = self.token_storage.encrypt(refresh_token) or ""
         if access_token:
             auth.set_session_tokens(access_token, 7200)
         auth.token_status = "VALID"
         auth.last_oauth_error = None
 
+        prev_org = self.token_storage.active_org_id
         self.token_storage.store_org_authorization(auth)
         self.token_storage.set_active_org_id(org_id)
+        if prev_org != org_id:
+            try:
+                from app.execution.dev_testing import dev_testing_manager
+                dev_testing_manager.reset_for_org_switch()
+            except Exception:
+                pass
 
         return {
             "status": "CONNECTED",
             "orgId": org_id,
             "instanceUrl": instance_url,
             "environment": env,
+            "organizationType": organization_type or None,
+            "isSandbox": is_sandbox,
             "orgName": auth.org_name or "Salesforce Org",
             "tokenIssuedAt": auth.connected_since
         }
+
+    async def _fetch_authoritative_org_metadata(
+        self,
+        instance_url: str,
+        access_token: str,
+    ) -> Optional[Dict]:
+        """Queries Salesforce Organization (OrganizationType, IsSandbox, Name) best-effort."""
+        soql = "SELECT Id, Name, OrganizationType, IsSandbox FROM Organization LIMIT 1"
+        url = f"{instance_url}/services/data/v60.0/query?{urlencode({'q': soql})}"
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code == 200:
+                    records = resp.json().get("records") or []
+                    if records and isinstance(records[0], dict):
+                        return records[0]
+        except Exception:
+            pass
+        return None
 
     async def refresh_access_token(self, org_id: Optional[str] = None) -> bool:
         auth = self.token_storage.find_org_by_id(org_id) if org_id else self.token_storage.get_active_authorization()
@@ -226,6 +319,11 @@ class SalesforceOAuthService:
         if auth.is_mock:
             return auth.has_valid_access_token()
 
+        if getattr(self.token_storage, "keystore_error", None):
+            # Preserve encrypted_refresh_token intact and surface clear recoverable keystore error
+            auth.last_oauth_error = self.token_storage.keystore_error
+            return False
+
         decrypted_refresh = self.token_storage.get_decrypted_refresh_token(auth.org_id)
         if not decrypted_refresh:
             auth.token_status = "EXPIRED"
@@ -233,7 +331,12 @@ class SalesforceOAuthService:
             return False
 
         token_url = self.config.get_token_url(auth.environment)
-        client_id = self.config.client_id or "3MVG9_x.TprExu1.p.9xM"  # Fallback
+        client_id = (self.config.client_id or "").strip()
+        if not client_id:
+            auth.last_oauth_error = (
+                "OAuth Consumer Key (clientId) is not configured. Save your Connected App clientId before refreshing."
+            )
+            return False
 
         payload = {
             "grant_type": "refresh_token",
@@ -248,11 +351,22 @@ class SalesforceOAuthService:
                     data = resp.json()
                     new_access = data.get("access_token")
                     if new_access:
+                        if data.get("instance_url"):
+                            try:
+                                validated_url = validate_salesforce_instance_url(data["instance_url"])
+                            except ValueError as ve:
+                                auth.last_oauth_error = f"Rejected untrusted instance_url from refresh response: {ve}"
+                                return False
+                            auth.instance_url = validated_url
+                            auth.my_domain = SalesforceDomainUtil.extract_my_domain(validated_url)
+                            auth.environment = SalesforceDomainUtil.resolve_authoritative_environment(
+                                validated_url,
+                                organization_type=auth.organization_type or None,
+                                is_sandbox=auth.is_sandbox,
+                            )
                         auth.set_session_tokens(new_access, 7200)
                         auth.token_status = "VALID"
                         auth.last_oauth_error = None
-                        if "instance_url" in data:
-                            auth.instance_url = data["instance_url"].rstrip("/")
                         self.token_storage.persist_all_orgs_to_disk()
                         return True
                 elif resp.status_code in (400, 401):

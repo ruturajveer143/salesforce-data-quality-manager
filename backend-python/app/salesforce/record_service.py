@@ -9,6 +9,7 @@ from app.matching.field_eligibility import (
     is_system_or_technical_field,
     lookup_field_meta,
 )
+from app.salesforce.domain_util import validate_sf_id, validate_sobject_name
 from app.salesforce.oauth import salesforce_oauth_service
 from app.salesforce.token_storage import oauth_token_storage
 
@@ -355,6 +356,7 @@ class SalesforceLiveRecordService:
         if not token or not active:
             return self._offline_describe_fallback(canonical)
 
+        canonical = validate_sobject_name(canonical)
         url = f"{active.instance_url.rstrip('/')}/services/data/v60.0/sobjects/{canonical}/describe"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -521,7 +523,8 @@ class SalesforceLiveRecordService:
             elif "Id" in valid_fields:
                 order_clause = " ORDER BY Id ASC"
 
-        soql = f"SELECT {field_list_str} FROM {canonical}{order_clause} LIMIT {limit}"
+        safe_limit = max(1, min(int(limit or 200), 50000))
+        soql = f"SELECT {field_list_str} FROM {validate_sobject_name(canonical)}{order_clause} LIMIT {safe_limit}"
         url = f"{active.instance_url.rstrip('/')}/services/data/v60.0/query?q={quote(soql)}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -589,6 +592,8 @@ class SalesforceLiveRecordService:
         if not token or not active:
             return None
 
+        canonical = validate_sobject_name(canonical)
+        record_id = validate_sf_id(record_id, "recordId")
         url = f"{active.instance_url.rstrip('/')}/services/data/v60.0/sobjects/{canonical}/{record_id}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -633,6 +638,8 @@ class SalesforceLiveRecordService:
         if not patch_payload:
             return True
 
+        canonical = validate_sobject_name(canonical)
+        record_id = validate_sf_id(record_id, "recordId")
         url = f"{active.instance_url.rstrip('/')}/services/data/v60.0/sobjects/{canonical}/{record_id}"
         headers = {
             "Authorization": f"Bearer {token}",

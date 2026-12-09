@@ -4,7 +4,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from app.salesforce.oauth import OAuthConfig, salesforce_oauth_service
 from app.salesforce.org_manager import multi_org_manager
-from app.salesforce.token_storage import oauth_token_storage
+from app.salesforce.token_storage import OAuthKeystoreError, oauth_token_storage
 
 router = APIRouter(tags=["OAuth & Multi-Org"])
 
@@ -76,7 +76,7 @@ async def get_oauth_status():
 
         name = active.org_name
         if not name:
-            name = "[FIXTURE] " + active.environment if active.is_mock else "Developer Edition OrgA"
+            name = "[FIXTURE] " + active.environment if active.is_mock else "Salesforce Org"
 
         if active.token_status == "EXPIRED" and not active.has_valid_access_token():
             return {
@@ -96,21 +96,27 @@ async def get_oauth_status():
             }
 
         is_conn = active.has_valid_access_token() or active.has_refresh_token()
+        keystore_err = getattr(oauth_token_storage, "keystore_error", None)
         return {
             "status": "CONNECTED" if is_conn else "CONNECTION_EXPIRED",
             "connected": is_conn,
             "orgId": active.org_id,
             "orgName": name,
             "environment": active.environment,
+            "organizationType": getattr(active, "organization_type", "") or None,
+            "isSandbox": getattr(active, "is_sandbox", None),
             "instanceUrl": active.instance_url,
             "verifiedApiVersion": active.verified_api_version,
             "isMock": active.is_mock,
             "isFixture": active.is_mock,
             "hasValidAccessToken": active.has_valid_access_token(),
             "hasRefreshToken": active.has_refresh_token(),
-            "oauthError": active.last_oauth_error,
+            "oauthError": active.last_oauth_error or keystore_err,
+            "keystoreError": keystore_err,
+            "keystoreMode": getattr(oauth_token_storage, "keystore_mode", "UNKNOWN"),
             "connectedSince": active.connected_since
         }
+    keystore_err = getattr(oauth_token_storage, "keystore_error", None)
     return {
         "status": "DISCONNECTED",
         "connected": False,
@@ -119,7 +125,9 @@ async def get_oauth_status():
         "environment": "DISCONNECTED",
         "instanceUrl": None,
         "isMock": False,
-        "isFixture": False
+        "isFixture": False,
+        "keystoreError": keystore_err,
+        "keystoreMode": getattr(oauth_token_storage, "keystore_mode", "UNKNOWN"),
     }
 
 
@@ -146,23 +154,36 @@ async def handle_oauth_callback(payload: OAuthCallbackPayload):
             redirect_uri=payload.redirectUri
         )
         return res
+    except OAuthKeystoreError as ke:
+        return JSONResponse(status_code=503, content={"error": str(ke), "code": "OAUTH_KEYSTORE_ERROR"})
     except Exception as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
 
 
 @router.post("/api/oauth/refresh")
 async def refresh_oauth():
+    if getattr(oauth_token_storage, "keystore_error", None):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": oauth_token_storage.keystore_error,
+                "code": "OAUTH_KEYSTORE_ERROR",
+            },
+        )
     success = await salesforce_oauth_service.refresh_access_token()
     if success:
         return {"status": "REFRESHED", "hasValidAccessToken": True}
+    active = oauth_token_storage.get_active_authorization()
+    detail = (active.last_oauth_error if active and active.last_oauth_error else None) or "Failed to refresh Salesforce access token"
     return JSONResponse(
         status_code=400,
-        content={"error": "Failed to refresh Salesforce access token"}
+        content={"error": detail}
     )
 
 
 @router.post("/api/oauth/disconnect")
 async def disconnect_oauth(body: Optional[Dict] = Body(None)):
+    from app.execution.dev_testing import dev_testing_manager
     from app.salesforce.record_service import salesforce_record_service
     org_id = body.get("orgId") if body else None
     if org_id:
@@ -173,6 +194,7 @@ async def disconnect_oauth(body: Optional[Dict] = Body(None)):
         if active:
             oauth_token_storage.remove_org_authorization(active.org_id)
             salesforce_record_service.clear_cache(org_id=active.org_id)
+    dev_testing_manager.reset_for_org_switch()
     return {"status": "DISCONNECTED", "message": "Salesforce disconnected successfully"}
 
 
@@ -188,8 +210,12 @@ async def list_authorized_orgs():
 
 @router.post("/api/oauth/switch-org")
 async def switch_active_org(payload: SwitchOrgPayload):
+    from app.execution.dev_testing import dev_testing_manager
+    prev_id = oauth_token_storage.active_org_id
     success = oauth_token_storage.set_active_org_id(payload.orgId)
     if success:
+        if prev_id != payload.orgId:
+            dev_testing_manager.reset_for_org_switch()
         active = oauth_token_storage.get_active_authorization()
         return {
             "status": "SWITCHED",

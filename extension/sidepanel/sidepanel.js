@@ -875,12 +875,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
       // Update Salesforce Sync Pill
       if (dashSyncPill && syncStatus) {
+        const syncedNum = syncStatus.syncedToSalesforce ?? syncStatus.syncedCount ?? 0;
+        const pendingNum = syncStatus.pendingSync ?? syncStatus.pendingCount ?? 0;
         if (syncStatus.salesforceConnected) {
           dashSyncPill.className = 'dash-sync-pill';
-          dashSyncPill.textContent = `Org Connected (${syncStatus.syncedCount || 0} Synced)`;
+          dashSyncPill.textContent = `Org Connected (${syncedNum} Synced)`;
         } else {
           dashSyncPill.className = 'dash-sync-pill warning';
-          dashSyncPill.textContent = `Org Disconnected (${syncStatus.pendingCount || 0} Pending)`;
+          dashSyncPill.textContent = `Org Disconnected (${pendingNum} Pending)`;
         }
       }
 
@@ -1093,12 +1095,13 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // Recent merge transactions
-    if (txData && Array.isArray(txData.transactions)) {
-      txData.transactions.slice(0, 3).forEach(tx => {
+    const recentTxs = Array.isArray(txData) ? txData : (txData && Array.isArray(txData.transactions) ? txData.transactions : []);
+    if (recentTxs.length > 0) {
+      recentTxs.slice(0, 3).forEach(tx => {
         let badgeClass = 'badge-info';
         if (tx.status === 'SUCCESS') badgeClass = 'badge-success';
         else if (tx.status === 'FAILED') badgeClass = 'badge-danger';
-        else if (tx.status === 'PARTIAL') badgeClass = 'badge-warning';
+        else if (tx.status === 'PARTIAL' || tx.status === 'PARTIALLY_COMPLETED') badgeClass = 'badge-warning';
 
         activities.push({
           badge: tx.status || 'MERGE',
@@ -1112,13 +1115,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Salesforce Audit Sync Activity
     if (syncStatus) {
+      const syncedNum = syncStatus.syncedToSalesforce ?? syncStatus.syncedCount ?? 0;
+      const pendingNum = syncStatus.pendingSync ?? syncStatus.pendingCount ?? 0;
       activities.push({
         badge: syncStatus.salesforceConnected ? 'SYNCED' : 'PENDING',
         badgeClass: syncStatus.salesforceConnected ? 'badge-success' : 'badge-warning',
         title: 'Salesforce Audit Sync',
         detail: syncStatus.salesforceConnected
-          ? `${syncStatus.syncedCount || 0} transactions synchronized with active org`
-          : `${syncStatus.pendingCount || 0} transactions queued locally (Org disconnected)`,
+          ? `${syncedNum} transactions synchronized with active org`
+          : `${pendingNum} transactions queued locally (Org disconnected)`,
         time: 'Sync state'
       });
     }
@@ -1701,7 +1706,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const orgs = Array.isArray(res) ? res : (res.orgs || []);
-        const activeOrgId = res.activeOrgId || (orgs.find(o => o.isActive)?.orgId);
+        const activeOrgId = res.activeOrgId || (orgs.find(o => o.isCurrent || o.isActive)?.orgId);
         const hasMockOrgs = orgs.some(o => o.isMock || o.isFixture);
 
         if (multiOrgModeBadge) {
@@ -4782,16 +4787,26 @@ document.addEventListener('DOMContentLoaded', () => {
       lastExecutedResult = null;
       wizardFieldFilter = 'all';
 
+      if (!clusterId || !String(clusterId).trim()) {
+        throw new Error('Explicit duplicate cluster selection is required before opening the Merge Safety Wizard.');
+      }
+
       const isLive = currentMode === 'LIVE';
       const sourceParam = isLive ? '&source=LIVE' : '';
-      const proposal = await sendApiRequest(`/api/resolution/merge-proposal?sObjectType=${encodeURIComponent(sObjectType)}&masterRecordId=${encodeURIComponent(masterRecordId)}&clusterId=${encodeURIComponent(clusterId || '')}${sourceParam}`, {
+      const scanIdParam = (typeof activeScanJobId === 'string' && activeScanJobId) ? `&scanId=${encodeURIComponent(activeScanJobId)}` : '';
+      const proposalPayload = {
+        sObjectType,
+        clusterId: String(clusterId).trim(),
+        masterRecordId,
+        userOverrides,
+        source: isLive ? 'LIVE' : 'MOCK'
+      };
+      if (typeof activeScanJobId === 'string' && activeScanJobId) {
+        proposalPayload.scanId = activeScanJobId;
+      }
+      const proposal = await sendApiRequest(`/api/resolution/merge-proposal?sObjectType=${encodeURIComponent(sObjectType)}&masterRecordId=${encodeURIComponent(masterRecordId || '')}&clusterId=${encodeURIComponent(String(clusterId).trim())}${scanIdParam}${sourceParam}`, {
         method: 'POST',
-        body: Object.keys(userOverrides).length > 0 ? JSON.stringify({
-          sObjectType,
-          masterRecordId,
-          userOverrides,
-          source: isLive ? 'LIVE' : 'MOCK'
-        }) : undefined
+        body: JSON.stringify(proposalPayload)
       });
 
       activeMergeProposal = proposal;
@@ -5584,16 +5599,25 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
           nextStepBtn.disabled = true;
           nextStepBtn.textContent = 'Loading Field Comparison...';
-          const updatedProposal = await sendApiRequest(`/api/resolution/merge-proposal?sObjectType=${encodeURIComponent(sObjectType)}&masterRecordId=${encodeURIComponent(selectedMasterId)}&clusterId=${encodeURIComponent(activeMergeProposal.clusterId || '')}${sourceParam}`, {
+          const step2ClusterId = (activeMergeProposal && activeMergeProposal.clusterId) ? String(activeMergeProposal.clusterId).trim() : '';
+          if (!step2ClusterId) {
+            throw new Error('Missing clusterId on active merge proposal. Please re-select the duplicate cluster.');
+          }
+          const step2Payload = {
+            sObjectType,
+            clusterId: step2ClusterId,
+            masterRecordId: selectedMasterId,
+            secondaryRecordIds: selectedSecondaryIds,
+            survivorshipRules,
+            userOverrides,
+            source: isLive ? 'LIVE' : 'MOCK'
+          };
+          if (typeof activeScanJobId === 'string' && activeScanJobId) {
+            step2Payload.scanId = activeScanJobId;
+          }
+          const updatedProposal = await sendApiRequest(`/api/resolution/merge-proposal?sObjectType=${encodeURIComponent(sObjectType)}&masterRecordId=${encodeURIComponent(selectedMasterId)}&clusterId=${encodeURIComponent(step2ClusterId)}${sourceParam}`, {
             method: 'POST',
-            body: JSON.stringify({
-              sObjectType,
-              masterRecordId: selectedMasterId,
-              secondaryRecordIds: selectedSecondaryIds,
-              survivorshipRules,
-              userOverrides,
-              source: isLive ? 'LIVE' : 'MOCK'
-            })
+            body: JSON.stringify(step2Payload)
           });
           const preservedRecords = activeMergeProposal.records || [];
           activeMergeProposal = updatedProposal;
@@ -5610,16 +5634,25 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
           nextStepBtn.disabled = true;
           nextStepBtn.textContent = 'Checking Related Records...';
-          const updatedProposal = await sendApiRequest(`/api/resolution/merge-proposal?sObjectType=${encodeURIComponent(sObjectType)}&masterRecordId=${encodeURIComponent(selectedMasterId)}&clusterId=${encodeURIComponent(activeMergeProposal.clusterId || '')}${sourceParam}`, {
+          const step3ClusterId = (activeMergeProposal && activeMergeProposal.clusterId) ? String(activeMergeProposal.clusterId).trim() : '';
+          if (!step3ClusterId) {
+            throw new Error('Missing clusterId on active merge proposal. Please re-select the duplicate cluster.');
+          }
+          const step3Payload = {
+            sObjectType,
+            clusterId: step3ClusterId,
+            masterRecordId: selectedMasterId,
+            secondaryRecordIds: selectedSecondaryIds,
+            survivorshipRules,
+            userOverrides,
+            source: isLive ? 'LIVE' : 'MOCK'
+          };
+          if (typeof activeScanJobId === 'string' && activeScanJobId) {
+            step3Payload.scanId = activeScanJobId;
+          }
+          const updatedProposal = await sendApiRequest(`/api/resolution/merge-proposal?sObjectType=${encodeURIComponent(sObjectType)}&masterRecordId=${encodeURIComponent(selectedMasterId)}&clusterId=${encodeURIComponent(step3ClusterId)}${sourceParam}`, {
             method: 'POST',
-            body: JSON.stringify({
-              sObjectType,
-              masterRecordId: selectedMasterId,
-              secondaryRecordIds: selectedSecondaryIds,
-              survivorshipRules,
-              userOverrides,
-              source: isLive ? 'LIVE' : 'MOCK'
-            })
+            body: JSON.stringify(step3Payload)
           });
           const preservedRecords = activeMergeProposal.records || [];
           activeMergeProposal = updatedProposal;
@@ -5640,7 +5673,9 @@ document.addEventListener('DOMContentLoaded', () => {
             method: 'POST',
             body: JSON.stringify({
               sObjectType,
+              proposalId: activeMergeProposal.proposalId || activeMergeProposal.transactionId,
               transactionId: activeMergeProposal.transactionId,
+              clusterId: activeMergeProposal.clusterId,
               masterRecordId: selectedMasterId,
               secondaryRecordIds: selectedSecondaryIds,
               expectedOriginalValues: expectedOriginalValues
@@ -5683,11 +5718,21 @@ document.addEventListener('DOMContentLoaded', () => {
             method: 'POST',
             body: JSON.stringify({
               approvedBy: 'CurrentExtensionUser',
-              approvalNotes: 'Approved via Guided Merge Stage 5 Confirmation'
+              approvalNotes: 'Approved via Guided Merge Stage 5 Confirmation',
+              userNotes: 'Approved via Guided Merge Stage 5 Confirmation'
             })
           });
         } catch (apprErr) {
-          console.warn('[Approval Gate] Formal proposal approval notice:', apprErr);
+          const msg = 'Merge Approval Failed: ' + (apprErr && apprErr.message ? apprErr.message : String(apprErr));
+          if (errorBanner) {
+            errorBanner.textContent = msg;
+            errorBanner.classList.remove('hidden');
+          } else {
+            alert(msg);
+          }
+          executeMergeBtn.disabled = false;
+          executeMergeBtn.textContent = isLive ? 'Confirm & Merge in Salesforce' : 'Confirm & Merge';
+          return;
         }
       }
 
@@ -5700,6 +5745,7 @@ document.addEventListener('DOMContentLoaded', () => {
             transactionId: activeMergeProposal.transactionId || propId,
             sObjectType: sObjectType,
             clusterId: activeMergeProposal.clusterId,
+            scanId: activeMergeProposal.scanId || (typeof activeScanJobId === 'string' && activeScanJobId ? activeScanJobId : undefined),
             masterRecordId: selectedMasterId,
             secondaryRecordIds: selectedSecondaryIds,
             survivorshipRules: survivorshipRules,
@@ -5839,7 +5885,7 @@ document.addEventListener('DOMContentLoaded', () => {
           <title>${escapeHtml(dateStr)}: ${count} transactions</title>
           <rect x="${x}" y="${y}" width="${barWidth}" height="${barHeight}" rx="2" fill="#0284c7" opacity="0.85" />
           <text x="${x + barWidth / 2}" y="${Math.max(8, y - 2)}" text-anchor="middle" font-size="8" fill="#475569" font-weight="bold">${count}</text>
-          <text x="${x + barWidth / 2}" y="${chartHeight + 11}" text-anchor="middle" font-size="7" fill="#94a3b8">${shortDate}</text>
+          <text x="${x + barWidth / 2}" y="${chartHeight + 11}" text-anchor="middle" font-size="7" fill="#94a3b8">${escapeHtml(shortDate)}</text>
         </g>
       `;
     }).join('');
@@ -5927,13 +5973,13 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       const data = await sendApiRequest(query);
-      if (data && data.summary) {
+      if (data && !Array.isArray(data) && data.summary) {
         updateDashboardKPIsAndAnalytics(data.summary);
       }
 
-      const txs = (data && data.transactions) ? data.transactions : [];
-      totalAuditPages = data.totalPages || 1;
-      totalAuditCount = data.totalElements || data.totalCount || 0;
+      const txs = Array.isArray(data) ? data : ((data && Array.isArray(data.transactions)) ? data.transactions : []);
+      totalAuditPages = (data && !Array.isArray(data) && data.totalPages) ? data.totalPages : 1;
+      totalAuditCount = Array.isArray(data) ? data.length : (data ? (data.totalElements ?? data.totalCount ?? txs.length) : 0);
 
       // Update Pagination Bar
       if (txPaginationBar) {
@@ -6502,50 +6548,57 @@ document.addEventListener('DOMContentLoaded', () => {
     auditLogContainer.appendChild(table);
   }
 
-  // EXT-08: Reversal Preflight Handler with Flow/Trigger warnings
+  // EXT-08: Reversal Preflight Handler — honors backend canReverse=false honestly without fake rollback
   async function openReversalPreflight(opId, sObjectType, opTime) {
     try {
-      const res = await sendApiRequest(`/api/audit/reversal-preflight?sObjectType=${encodeURIComponent(sObjectType)}&recordId=0018W000024fQoHQAU&operationTimestampIso=${encodeURIComponent(opTime)}`, {
-        method: 'POST'
+      const res = await sendApiRequest('/api/audit/reversal-preflight', {
+        method: 'POST',
+        body: JSON.stringify({
+          transactionId: opId,
+          sObjectType: sObjectType,
+          operationTimestampIso: opTime
+        })
       });
 
-      if (res.concurrentModificationDetected) {
+      const canReverse = Boolean(res && res.canReverse === true);
+      if (res && res.concurrentModificationDetected) {
         confirmReversalBtn.classList.add('hidden');
         reversalModalBody.innerHTML = `
           <div class="safety-alert alert-danger" style="margin-bottom:12px; padding:10px; border-left:4px solid #ef4444; background:#fef2f2;">
             <strong style="color:#b91c1c;">REVERSAL BLOCKED: Concurrent Modification Detected</strong>
-            <p style="margin-top:6px; font-size:12px; color:#7f1d1d;">${escapeHtml(res.reason)}</p>
+            <p style="margin-top:6px; font-size:12px; color:#7f1d1d;">${escapeHtml(res.reason || 'Target records changed after this operation.')}</p>
           </div>
           <div style="font-size:12px; color:#64748b; line-height:1.4;">
-            <p><strong>Safety Rule:</strong> No guaranteed or instant rollback is permitted when target records have been altered in Salesforce after the original cleanup operation.</p>
+            <p><strong>Safety Rule:</strong> No guaranteed or instant rollback is permitted when target records have been altered in Salesforce after the original operation.</p>
           </div>
         `;
-      } else {
-        confirmReversalBtn.classList.remove('hidden');
-        confirmReversalBtn.onclick = () => {
-          alert('Compensating update initiated. Salesforce record values revalidated.');
-          hideReversalModal();
-        };
+      } else if (!canReverse) {
+        confirmReversalBtn.classList.add('hidden');
         reversalModalBody.innerHTML = `
           <div class="safety-alert alert-warning" style="margin-bottom:12px; padding:10px; border-left:4px solid #f59e0b; background:#fffbeb;">
-            <strong style="color:#b45309;">CRITICAL WARNING: Salesforce Side Effects</strong>
-            <p style="margin-top:6px; font-size:12px; color:#92400e;">
-              Salesforce updates are NOT guaranteed rollbacks. Reversing this change may trigger:
-            </p>
-            <ul style="margin: 6px 0 0 16px; font-size:12px; color:#92400e;">
-              <li>Salesforce Record-Triggered Flows & Processes</li>
-              <li>Apex Triggers & Validation Rules</li>
-              <li>Outbound Integration Messages & Webhooks</li>
-            </ul>
+            <strong style="color:#b45309;">Direct API Reversal Unavailable</strong>
+            <p style="margin-top:6px; font-size:12px; color:#92400e;">${escapeHtml((res && res.reason) || 'Salesforce native merges cannot be directly reversed via API.')}</p>
           </div>
-          <div style="font-size:12px; color:#334155; margin-bottom:8px; line-height:1.5;">
-            <p><strong>Preflight Revalidation:</strong> ${escapeHtml(res.reason)}</p>
-            <p><strong>Operation ID:</strong> <code>${escapeHtml(opId)}</code></p>
-            <p><strong>Target SObject:</strong> ${escapeHtml(sObjectType)}</p>
+          <div style="font-size:12px; color:#334155; margin-bottom:10px; line-height:1.5;">
+            <p><strong>Operation ID:</strong> <code>${escapeHtml(opId || 'N/A')}</code></p>
+            <p><strong>Target Object:</strong> ${escapeHtml(sObjectType || 'Unknown')}</p>
+            <p><strong>Recommended Action:</strong> ${escapeHtml((res && res.recommendedAction) || 'Use the Data Recovery & Undo Center to compare and restore field values from pre-merge snapshots.')}</p>
           </div>
-          <p style="font-size:12px; font-weight:600; color:#b91c1c;">
-            Do you confirm proceeding with this compensating update?
-          </p>
+          <button type="button" id="openRecoveryFromReversalBtn" class="btn btn-primary btn-sm">Open Data Recovery Center</button>
+        `;
+        const openRecBtn = document.getElementById('openRecoveryFromReversalBtn');
+        if (openRecBtn) {
+          openRecBtn.addEventListener('click', () => {
+            hideReversalModal();
+            if (navRecovery) navRecovery.click();
+          });
+        }
+      } else {
+        confirmReversalBtn.classList.add('hidden');
+        reversalModalBody.innerHTML = `
+          <div style="font-size:12px; color:#334155; line-height:1.5;">
+            <p>${escapeHtml((res && res.reason) || 'Use Data Recovery Center to restore approved snapshot field values.')}</p>
+          </div>
         `;
       }
       reversalModal.classList.remove('hidden');
@@ -6579,8 +6632,8 @@ document.addEventListener('DOMContentLoaded', () => {
       const summary = await sendApiRequest('/api/proposals/summary' + sourceParam);
       if (!summary) return;
 
-      const total = summary.total || 0;
-      const pending = summary.pending || 0;
+      const total = summary.totalProposals ?? summary.total ?? 0;
+      const pending = summary.pendingReview ?? summary.pending ?? 0;
       const approved = summary.approved || 0;
       const executed = summary.executed || 0;
       const closed = (summary.rejected || 0) + (summary.expired || 0);
@@ -7572,11 +7625,12 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function escapeHtml(str) {
-    if (!str) return '';
+    if (str === null || str === undefined) return '';
     return String(str)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 });
