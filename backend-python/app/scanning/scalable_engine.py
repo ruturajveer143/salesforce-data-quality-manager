@@ -29,9 +29,18 @@ from app.matching.rapid_matcher import MatchClassification, RapidIdentityMatcher
 from app.matching.survivorship import FieldSurvivorshipEngine
 from app.quality.rules import DataQualityEngine
 from app.scanning.salesforce_retriever import ScanCancelledError
+from app.scanning.sort_tags import (
+    ZERO_SORT_TAG,
+    SortTagTable,
+    compute_sort_tag,
+    load_sort_tag_table,
+    write_sort_tag_sidecar,
+)
 from app.scanning.workspace import ScanWorkspace
 
-INDEX_ENTRY_STRUCT = struct.Struct("<12sI12s")  # 12-byte keyed digest + 4-byte rec_idx + 12-byte inline sort tag
+# 12-byte keyed digest + 4-byte rec_idx + 12-byte inline tag field (always zero-filled since sort tags
+# moved to AES-256-GCM sidecars; non-zero values only appear in workspaces written by older builds).
+INDEX_ENTRY_STRUCT = struct.Struct("<12sI12s")
 LEGACY_INDEX_ENTRY_STRUCT = struct.Struct("<12sI")
 PAIR_ENTRY_STRUCT = struct.Struct("<II")     # two 4-byte rec indices (i < j)
 
@@ -85,9 +94,11 @@ class ScalableDuplicateEngine:
     """
     Executes duplicate detection incrementally over an encrypted ScanWorkspace:
       1. index_chunk(): Encrypts & saves chunk, extracts keyed opaque blocking keys across
-         64 hash partitions, and accumulates quality issue previews without full RAM retention.
+         64 hash partitions, stores the chunk's mega-block sort tags in an AES-256-GCM sidecar,
+         and accumulates quality issue previews without full RAM retention.
       2. generate_candidate_pair_buckets(): Reads 1/64th index partition at a time, enforces
-         max_block_size + mega-bucket windows across all chunks, and emits pairs into 32 pair buckets.
+         max_block_size + deterministic (sort tag, rec_idx) mega-bucket windows across all chunks,
+         and emits pairs into 32 pair buckets.
       3. evaluate_candidate_pair_buckets(): Deduplicates & sorts each pair bucket by chunk locality,
          runs exact RapidIdentityMatcher.evaluate() via 24-chunk LRU decryption cache, commits edges.
       4. build_clusters(): Decomposes match_edges via Union-Find connected components, runs exact
@@ -161,6 +172,7 @@ class ScalableDuplicateEngine:
 
         part_buffers: List[bytearray] = [bytearray() for _ in range(self.cfg.index_partitions)]
         feature_list: List[Tuple[Any, ...]] = []
+        sort_tags = bytearray()
         keys_emitted = 0
         crypto = self.workspace.crypto
         bcfg = self.blocking_config
@@ -175,20 +187,8 @@ class ScalableDuplicateEngine:
                 _plan=plan,
             )
             feature_list.append(pack_compact_feature_record(ext))
-            pre = ext.get("_pre")
-            raw_tag_src = (
-                (pre[0] if (pre is not None and ext["name"][0]) else (pre[4] if pre is not None else ""))
-                or NameStemmer.strip_legal_and_geo(ext["name"][0] or ext["company"][0] or "")
-            ).strip().lower()
-            # Hierarchical keyed HMAC prefix tag (12 bytes): preserves mega-block locality with zero plaintext PII on disk
-            if raw_tag_src:
-                raw_tag = (
-                    crypto.hash_blocking_key(f"t4:{raw_tag_src[:4]}")[:4]
-                    + crypto.hash_blocking_key(f"t8:{raw_tag_src[:8]}")[:4]
-                    + crypto.hash_blocking_key(f"t12:{raw_tag_src[:12]}")[:4]
-                )
-            else:
-                raw_tag = b"\x00" * 12
+            # Plaintext mega-block sort tag stays in memory; persisted only inside the AES-GCM sidecar below.
+            sort_tags += compute_sort_tag(ext)
             for bkey in CandidateBlockingEngine.extract_blocking_keys(
                 rec,
                 bcfg,
@@ -198,10 +198,12 @@ class ScalableDuplicateEngine:
             ):
                 digest = crypto.hash_blocking_key(bkey)
                 part_id = digest[0] % self.cfg.index_partitions
-                part_buffers[part_id].extend(INDEX_ENTRY_STRUCT.pack(digest, rec_idx, raw_tag))
+                part_buffers[part_id].extend(INDEX_ENTRY_STRUCT.pack(digest, rec_idx, ZERO_SORT_TAG))
                 keys_emitted += 1
 
         self.workspace.save_feature_chunk(chunk_id, feature_list)
+        # Written before the partition appends so every indexed record has an encrypted sort tag.
+        write_sort_tag_sidecar(crypto, self.workspace.indexes_dir, chunk_id, start_idx, bytes(sort_tags))
 
         for part_id, buf in enumerate(part_buffers):
             if not buf:
@@ -307,7 +309,7 @@ class ScalableDuplicateEngine:
             active_pool = pool or self.create_worker_pool(workers)
             try:
                 futs = {
-                    active_pool.submit(worker_pair_gen_partition, pid, starts, tile_span, max_b, mega_win): pid
+                    active_pool.submit(worker_pair_gen_partition, pid, starts, tile_span, max_b, mega_win, meta): pid
                     for pid in range(start_part, self.cfg.index_partitions)
                 }
                 completed_map: Dict[int, Dict[str, Any]] = {}
@@ -364,6 +366,8 @@ class ScalableDuplicateEngine:
                 "numStripes": num_stripes,
             }
 
+        sort_tag_table: Optional[SortTagTable] = None  # decrypted lazily on the first mega-block
+
         for part_id in range(start_part, self.cfg.index_partitions):
             if cancel_check and cancel_check():
                 raise ScanCancelledError("Scan cancelled during blocking pair generation.")
@@ -412,7 +416,10 @@ class ScalableDuplicateEngine:
                 if size > max_b:
                     capped_mega_blocks += 1
                     if use_inline_tag:
-                        uniq.sort(key=lambda idx: tags_by_idx.get(idx, b""))
+                        if sort_tag_table is None:
+                            sort_tag_table = load_sort_tag_table(self.workspace.crypto, self.workspace.indexes_dir, meta)
+                        tbl = sort_tag_table
+                        uniq.sort(key=lambda idx: tbl.mega_block_sort_key(idx, tags_by_idx))
                     else:
                         uniq.sort(key=self._mega_bucket_sort_key)
                     for a in range(size):

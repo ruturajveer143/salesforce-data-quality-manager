@@ -5,7 +5,10 @@ Security invariants:
   - Encryption keys are NEVER passed via process arguments, environment variables, logs, or plaintext files.
   - Each spawned worker unseals `key.dpapi` independently via Windows DPAPI (`CryptUnprotectData`).
   - Workers NEVER open or write to SQLite (`scan.db`) or shared manifests; only the single coordinator process writes SQLite.
-  - Workers write strictly to task/PID-owned files (`chunk_<id>.enc`, `fchunk_<id>.enc`, `part_<pid>_p<os_pid>.bin`).
+  - Workers write strictly to task/PID-owned files (`chunk_<id>.enc`, `fchunk_<id>.enc`, `sorttags_<id>.enc`,
+    `part_<pid>_p<os_pid>.bin`).
+  - Mega-block sort tags never reach disk in plaintext (AES-256-GCM sidecars only) and mega-block ordering is
+    (plaintext sort tag, rec_idx): identical to the in-process engine and independent of per-scan key material.
 """
 
 from __future__ import annotations
@@ -25,11 +28,17 @@ from app.matching.field_eligibility import (
     get_compiled_extraction_plan,
     pack_compact_feature_record,
 )
-from app.matching.normalizers import NameStemmer
 from app.matching.rapid_matcher import RapidIdentityMatcher
 from app.matching.survivorship import FieldSurvivorshipEngine
 from app.quality.rules import DataQualityEngine
 from app.scanning.dpapi_crypto import ScanCryptoContext
+from app.scanning.sort_tags import (
+    ZERO_SORT_TAG,
+    SortTagTable,
+    compute_sort_tag,
+    load_sort_tag_table,
+    write_sort_tag_sidecar,
+)
 
 INDEX_ENTRY_STRUCT = struct.Struct("<12sI12s")
 LEGACY_INDEX_ENTRY_STRUCT = struct.Struct("<12sI")
@@ -115,6 +124,7 @@ def worker_index_chunk(
     # 2. Extract compact features + blocking keys once per record
     part_buffers: List[bytearray] = [bytearray() for _ in range(n_parts)]
     feature_list: List[Tuple[Any, ...]] = []
+    sort_tags = bytearray()
     keys_emitted = 0
     extract_keys = CandidateBlockingEngine.extract_blocking_keys
     hash_key = crypto.hash_blocking_key
@@ -129,20 +139,8 @@ def worker_index_chunk(
             _plan=plan,
         )
         feature_list.append(pack_compact_feature_record(ext))
-        pre = ext.get("_pre")
-        raw_tag_src = (
-            (pre[0] if (pre is not None and ext["name"][0]) else (pre[4] if pre is not None else ""))
-            or NameStemmer.strip_legal_and_geo(ext["name"][0] or ext["company"][0] or "")
-        ).strip().lower()
-        # Hierarchical keyed HMAC prefix tag (12 bytes): preserves mega-block locality with zero plaintext PII on disk
-        if raw_tag_src:
-            raw_tag = (
-                hash_key(f"t4:{raw_tag_src[:4]}")[:4]
-                + hash_key(f"t8:{raw_tag_src[:8]}")[:4]
-                + hash_key(f"t12:{raw_tag_src[:12]}")[:4]
-            )
-        else:
-            raw_tag = b"\x00" * 12
+        # Plaintext mega-block sort tag stays in memory; persisted only inside the AES-GCM sidecar (step 3b).
+        sort_tags += compute_sort_tag(ext)
         for bkey in extract_keys(
             rec,
             bcfg,
@@ -152,13 +150,16 @@ def worker_index_chunk(
         ):
             digest = hash_key(bkey)
             part_id = digest[0] % n_parts
-            part_buffers[part_id].extend(pack_entry(digest, rec_idx, raw_tag))
+            part_buffers[part_id].extend(pack_entry(digest, rec_idx, ZERO_SORT_TAG))
             keys_emitted += 1
 
     # 3. Encrypt compact features chunk (pickle + zlib + AES-256-GCM)
     feat_fname = f"fchunk_{chunk_id:06d}.enc"
     feat_blob = crypto.encrypt_pickle(feature_list, aad_label=f"features/{feat_fname}")
     (features_dir / feat_fname).write_bytes(feat_blob)
+
+    # 3b. Chunk-owned AES-256-GCM sort-tag sidecar, written before any partition entry references these records
+    write_sort_tag_sidecar(crypto, indexes_dir, chunk_id, start_idx, bytes(sort_tags))
 
     # 4. Append into PID-isolated partition shards (zero write contention across workers)
     pid_tag = os.getpid()
@@ -188,12 +189,25 @@ def worker_index_chunk(
     }
 
 
+def _worker_sort_tag_table(chunk_meta: Optional[List[Tuple[int, int, int]]]) -> Optional[SortTagTable]:
+    """Decrypts the sort-tag sidecars once per worker and chunk layout (reused across partitions)."""
+    if not chunk_meta:
+        return None
+    ctx = _WORKER_CTX
+    sig = tuple((int(s), int(e), int(c)) for s, e, c in chunk_meta)
+    if ctx.get("_sort_tag_sig") != sig:
+        ctx["_sort_tag_table"] = load_sort_tag_table(ctx["crypto"], ctx["indexes_dir"], sig)
+        ctx["_sort_tag_sig"] = sig
+    return ctx["_sort_tag_table"]
+
+
 def worker_pair_gen_partition(
     part_id: int,
     starts: List[int],
     tile_span: int,
     max_b: int,
     mega_win: int,
+    chunk_meta: Optional[List[Tuple[int, int, int]]] = None,
 ) -> Tuple[int, int, int, int, Dict[int, bytes]]:
     """
     Processes one index partition (summing any single- or multi-PID shard files),
@@ -235,6 +249,8 @@ def worker_pair_gen_partition(
     total_buckets_seen = 0
     capped_mega_blocks = 0
     total_raw_pairs = 0
+    sort_tbl: Optional[SortTagTable] = None
+    sort_tbl_resolved = False  # sidecars decrypted lazily, once per partition task (and cached per worker)
 
     for indices in buckets.values():
         total_buckets_seen += 1
@@ -246,7 +262,14 @@ def worker_pair_gen_partition(
         if size > max_b:
             capped_mega_blocks += 1
             if not has_legacy:
-                uniq.sort(key=lambda idx: tags_by_idx.get(idx, b""))
+                if not sort_tbl_resolved:
+                    sort_tbl = _worker_sort_tag_table(chunk_meta)
+                    sort_tbl_resolved = True
+                if sort_tbl is not None:
+                    tbl = sort_tbl
+                    uniq.sort(key=lambda idx: tbl.mega_block_sort_key(idx, tags_by_idx))
+                else:
+                    uniq.sort(key=lambda idx: (tags_by_idx.get(idx, ZERO_SORT_TAG), idx))
             else:
                 uniq.sort()
             for a in range(size):

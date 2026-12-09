@@ -12,11 +12,12 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple, TypeVar
 
 from app.core.config import settings
 from app.scanning.dpapi_crypto import ScanCryptoContext
@@ -29,14 +30,142 @@ class WorkspaceStorageError(RuntimeError):
     """Raised when disk space is exhausted or workspace IO fails safely."""
 
 
+class WorkspaceFileLockedError(WorkspaceStorageError):
+    """A workspace file stayed locked by another process beyond the bounded Windows retry budget."""
+
+
+# --- Windows-safe atomic file replacement -----------------------------------------------------------
+# On Windows os.replace() is MoveFileExW(MOVEFILE_REPLACE_EXISTING). It fails with ERROR_ACCESS_DENIED (5)
+# while ANY handle to the destination is open - including handles that antivirus / Search-indexer services
+# open on a freshly renamed file - and with ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33) when a
+# file is open without FILE_SHARE_DELETE (Python's open() never grants it). POSIX rename() has none of these
+# failure modes. Readers/writers inside this process are therefore serialized per path, every write goes to
+# a unique temp file, and ONLY the atomic replace step is retried for those transient Windows errors within
+# a bounded budget; anything else, or a lock outlasting the budget, is raised to the caller.
+_WIN_ERROR_ACCESS_DENIED = 5
+_WIN_ERROR_SHARING_VIOLATION = 32
+_WIN_ERROR_LOCK_VIOLATION = 33
+_WIN_ERROR_DIR_NOT_EMPTY = 145  # rmdir after a file inside was delete-pending behind another handle
+_TRANSIENT_SHARING_WINERRORS: FrozenSet[int] = frozenset(
+    {_WIN_ERROR_ACCESS_DENIED, _WIN_ERROR_SHARING_VIOLATION, _WIN_ERROR_LOCK_VIOLATION}
+)
+_TRANSIENT_DELETE_WINERRORS: FrozenSet[int] = _TRANSIENT_SHARING_WINERRORS | {_WIN_ERROR_DIR_NOT_EMPTY}
+MANIFEST_IO_RETRY_BUDGET_S = 2.0
+WORKSPACE_CLEANUP_RETRY_BUDGET_S = 2.0
+_RETRY_INITIAL_DELAY_S = 0.005
+_RETRY_MAX_DELAY_S = 0.1
+
+_T = TypeVar("_T")
+_manifest_locks_guard = threading.Lock()
+_manifest_locks: Dict[str, "threading.RLock"] = {}
+
+
+def _manifest_lock(path: Path) -> "threading.RLock":
+    """Process-wide lock per manifest path, shared by every ScanWorkspace handle and list_scan_workspaces()."""
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _manifest_locks_guard:
+        lock = _manifest_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _manifest_locks[key] = lock
+        return lock
+
+
+def _is_transient_windows_error(exc: BaseException, winerrors: FrozenSet[int] = _TRANSIENT_SHARING_WINERRORS) -> bool:
+    """True only for the listed Windows error codes (POSIX OSErrors carry no `winerror` and are never retried)."""
+    return isinstance(exc, OSError) and getattr(exc, "winerror", None) in winerrors
+
+
+def _retry_transient_windows_io(
+    op: Callable[[], _T],
+    *,
+    budget_s: float,
+    winerrors: FrozenSet[int] = _TRANSIENT_SHARING_WINERRORS,
+) -> _T:
+    """Runs `op`, retrying ONLY transient Windows sharing/lock violations with capped exponential backoff.
+
+    Any other error propagates immediately. When the budget is exhausted the last transient error is
+    re-raised unchanged, annotated with `dqm_retry_attempts` / `dqm_retry_elapsed_s` for diagnostics.
+    """
+    start = time.monotonic()
+    deadline = start + max(0.0, float(budget_s))
+    delay = _RETRY_INITIAL_DELAY_S
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            return op()
+        except OSError as exc:
+            if not _is_transient_windows_error(exc, winerrors):
+                raise
+            now = time.monotonic()
+            if now >= deadline:
+                exc.dqm_retry_attempts = attempts  # type: ignore[attr-defined]
+                exc.dqm_retry_elapsed_s = round(now - start, 3)  # type: ignore[attr-defined]
+                raise
+            time.sleep(min(delay, deadline - now))
+            delay = min(delay * 2.0, _RETRY_MAX_DELAY_S)
+
+
+def _discard_temp_file(path: Path) -> None:
+    """Best-effort removal of OUR uniquely named temp file; callers always re-raise their original error."""
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _atomic_write_bytes(target: Path, data: bytes, *, replace_budget_s: float) -> None:
+    """Crash-safe replace: unique temp file in the same directory -> flush + fsync -> atomic os.replace().
+
+    Readers observe either the complete previous file or the complete new file. On failure the temp file
+    is removed and the previous file is left untouched.
+    """
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            _retry_transient_windows_io(lambda: os.replace(tmp_path, target), budget_s=replace_budget_s)
+        except OSError as exc:
+            if not _is_transient_windows_error(exc):
+                raise
+            raise WorkspaceFileLockedError(
+                f"Could not atomically replace '{target.name}': Windows access-denied/sharing violation "
+                f"(WinError {getattr(exc, 'winerror', '?')}) persisted for "
+                f"{getattr(exc, 'dqm_retry_elapsed_s', '?')}s over {getattr(exc, 'dqm_retry_attempts', '?')} "
+                "attempts. The file is most likely held open by another process (for example antivirus, a "
+                "file indexer or backup software); if this keeps happening, also check the permissions of "
+                "the scan workspace folder. The previous version was left intact."
+            ) from exc
+    except BaseException:
+        _discard_temp_file(tmp_path)
+        raise
+
+
+def _read_manifest_file(path: Path) -> Optional[Dict[str, Any]]:
+    """Reads one manifest under the same in-process lock as writers (transient Windows locks retried)."""
+    with _manifest_lock(path):
+        try:
+            raw = _retry_transient_windows_io(path.read_bytes, budget_s=MANIFEST_IO_RETRY_BUDGET_S)
+        except FileNotFoundError:
+            return None
+    data = json.loads(raw.decode("utf-8"))
+    return data if isinstance(data, dict) else None
+
+
 class ScanWorkspace:
     """
     Isolated per-scan workspace at `%USERPROFILE%/.salesforce-dqm/scan-workspaces/<scanId>/`:
-      - manifest.json (safe scan state/stats metadata; zero plaintext records)
+      - manifest.json (safe scan state/stats metadata; zero plaintext records; atomic, lock-serialized replace)
       - key.dpapi     (Windows DPAPI-sealed ephemeral 256-bit AES-GCM key)
       - scan.db       (SQLite WAL index for chunk locators, edges, paginated clusters & checkpoints)
       - records/      (zlib + AES-256-GCM encrypted record chunks)
-      - indexes/      (opaque keyed-HMAC blocking index partitions; zero plaintext PII)
+      - indexes/      (opaque keyed-HMAC blocking index partitions + AES-256-GCM mega-block sort-tag
+                       sidecars; zero plaintext PII)
       - results/      (zlib + AES-256-GCM encrypted cluster & quality payloads)
       - checkpoints/  (incremental cursor/pair-partition files & JSON checkpoints)
     """
@@ -189,22 +318,25 @@ class ScanWorkspace:
             conn.commit()
 
     def write_manifest(self, manifest: Dict[str, Any]) -> None:
-        """Persists scan state/metrics metadata cleanly (must never contain plaintext CRM records)."""
+        """Atomically persists scan state/metrics metadata (must never contain plaintext CRM records).
+
+        Serialized per manifest path across threads and workspace handles, written to a unique fsync'ed
+        temp file and swapped in with os.replace(); transient Windows sharing violations on the swap are
+        retried within MANIFEST_IO_RETRY_BUDGET_S, after which WorkspaceFileLockedError is raised.
+        """
         self.ensure_disk_headroom(64 * 1024)
-        tmp = self.root_dir / "manifest.json.tmp"
+        payload = json.dumps(manifest, indent=2).encode("utf-8")
         try:
-            tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-            os.replace(tmp, self.manifest_path)
+            with _manifest_lock(self.manifest_path):
+                _atomic_write_bytes(self.manifest_path, payload, replace_budget_s=MANIFEST_IO_RETRY_BUDGET_S)
         except OSError as exc:
             if exc.errno == errno.ENOSPC:
                 raise WorkspaceStorageError("Disk full while updating scan manifest.") from exc
             raise
 
     def read_manifest(self) -> Optional[Dict[str, Any]]:
-        if not self.manifest_path.is_file():
-            return None
         try:
-            return json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            return _read_manifest_file(self.manifest_path)
         except Exception:
             return None
 
@@ -649,8 +781,18 @@ class ScanWorkspace:
             resolved = self.root_dir.resolve()
             if resolved.parent != self.workspaces_root:
                 return False
-            if resolved.exists():
-                shutil.rmtree(resolved, ignore_errors=False)
+
+            def _remove_tree() -> None:
+                if resolved.exists():
+                    shutil.rmtree(resolved, ignore_errors=False)
+
+            # A file still held by antivirus/indexer becomes delete-pending on Windows, so the tree removal can
+            # fail transiently (sharing violation / directory not empty): retry within a bounded budget only.
+            _retry_transient_windows_io(
+                _remove_tree,
+                budget_s=WORKSPACE_CLEANUP_RETRY_BUDGET_S,
+                winerrors=_TRANSIENT_DELETE_WINERRORS,
+            )
             return True
         except Exception:
             return False
@@ -667,10 +809,11 @@ def list_scan_workspaces(base_dir: Optional[Path] = None) -> List[Dict[str, Any]
         mf = child / "manifest.json"
         if mf.is_file():
             try:
-                data = json.loads(mf.read_text(encoding="utf-8"))
-                data.setdefault("scanId", child.name)
-                found.append(data)
-                continue
+                data = _read_manifest_file(mf)
+                if data is not None:
+                    data.setdefault("scanId", child.name)
+                    found.append(data)
+                    continue
             except Exception:
                 pass
         found.append({"scanId": child.name, "state": "ABANDONED", "corruptManifest": True})
