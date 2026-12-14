@@ -11,14 +11,32 @@
   let lastDispatchedKey = null;
   let debounceTimer = null;
 
+  function isSalesforceHostname(hostname) {
+    if (!hostname) return false;
+    const h = hostname.trim().toLowerCase().replace(/\.+$/, '');
+    return h === 'salesforce.com' || h.endsWith('.salesforce.com') ||
+           h === 'force.com' || h.endsWith('.force.com') ||
+           h === 'cloudforce.com' || h.endsWith('.cloudforce.com') ||
+           h === 'salesforce-setup.com' || h.endsWith('.salesforce-setup.com');
+  }
+
   function classifyEnvironment(hostname) {
-    if (!hostname) return 'PRODUCTION';
-    const h = hostname.toLowerCase();
-    if (h.includes('-dev-ed') || h.includes('.dev-ed.') || h.includes('.develop.') || h.includes('trailblaze')) {
-      return 'DEVELOPER';
-    }
-    if (h === 'test.salesforce.com' || h.includes('.sandbox.') || h.includes('--') || /^[a-z0-9-]+\.cs[0-9]+/i.test(h)) {
+    if (!isSalesforceHostname(hostname)) return 'PRODUCTION';
+    const h = hostname.trim().toLowerCase().replace(/\.+$/, '');
+    // Evaluate SANDBOX/SCRATCH strictly BEFORE Developer Edition
+    if (
+      h === 'test.salesforce.com' ||
+      h.endsWith('.test.salesforce.com') ||
+      h.includes('.sandbox.') ||
+      h.includes('.scratch.') ||
+      h.includes('--') ||
+      /(?:^|\.)cs\d+\./i.test(h)
+    ) {
       return 'SANDBOX';
+    }
+    // Authoritative Enhanced Domain segments only (never bare '-dev-ed' or 'trailblaze' substrings)
+    if (h.includes('.develop.') || h.includes('.trailblaze.')) {
+      return 'DEVELOPER';
     }
     return 'PRODUCTION';
   }
@@ -31,12 +49,15 @@
     }
     const suffixes = [
       '.develop.my.salesforce-setup.com',
+      '.trailblaze.my.salesforce-setup.com',
       '.sandbox.my.salesforce-setup.com',
       '.scratch.my.salesforce-setup.com',
       '.develop.my.salesforce.com',
+      '.trailblaze.my.salesforce.com',
       '.sandbox.my.salesforce.com',
       '.scratch.my.salesforce.com',
       '.develop.lightning.force.com',
+      '.trailblaze.lightning.force.com',
       '.sandbox.lightning.force.com',
       '.scratch.lightning.force.com',
       '.my.salesforce-setup.com',
@@ -58,19 +79,8 @@
   }
 
   function detectOrgIdFromPublicDom() {
-    try {
-      const metaOrg = document.querySelector('meta[name="salesforce-org-id"], meta[name="org-id"]');
-      if (metaOrg && metaOrg.content && /^00D[a-zA-Z0-9]{12,15}$/.test(metaOrg.content.trim())) {
-        return metaOrg.content.trim();
-      }
-      const elWithOrg = document.querySelector('[data-org-id], [data-orgid]');
-      if (elWithOrg) {
-        const id = (elWithOrg.getAttribute('data-org-id') || elWithOrg.getAttribute('data-orgid') || '').trim();
-        if (id && /^00D[a-zA-Z0-9]{12,15}$/.test(id)) {
-          return id;
-        }
-      }
-    } catch (_) {}
+    // Intentionally disabled: untrusted page DOM attributes (meta[name="salesforce-org-id"],
+    // [data-org-id]) must never be trusted to identify or switch the active Salesforce org.
     return null;
   }
 

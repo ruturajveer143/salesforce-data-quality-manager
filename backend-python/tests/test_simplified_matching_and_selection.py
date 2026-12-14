@@ -215,7 +215,7 @@ async def test_scan_and_eligible_fields_api_single_source_of_truth():
     finally:
         oauth_token_storage.authorized_orgs.pop("00D_SIMPLIFIED_TEST", None)
         salesforce_record_service.clear_cache(org_id="00D_SIMPLIFIED_TEST")
-        oauth_token_storage.set_active_org_id(orig_active or "00Dak000018GKPAEA4")
+        oauth_token_storage.set_active_org_id(orig_active or "00D000000000001AAA")
 
 
 def test_custom_object_numeric_picklist_date_and_percent_discovery_and_matching():

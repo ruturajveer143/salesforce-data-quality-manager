@@ -44,6 +44,10 @@ class MergePolicy:
         # Explicit bulk job approval is mandatory regardless of policy preset.
         self.skip_review_required = False
         self.batch_review_mode = batch_review_mode
+        # Finding B-4: a score alone is never sufficient. Only clusters the matcher labelled
+        # "confirmed" (zero hard conflicts) may enter a bulk job — regardless of policy preset.
+        self.required_match_label = "confirmed"
+        self.allow_hard_conflicts = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -55,7 +59,32 @@ class MergePolicy:
             "skipReviewRequired": False,
             "approvalRequired": True,
             "batchReviewMode": self.batch_review_mode,
+            "requiredMatchLabel": self.required_match_label,
+            "allowReviewRequiredClusters": False,
         }
+
+
+MATCH_LABEL_CONFIRMED = "confirmed"
+MATCH_LABEL_REVIEW_REQUIRED = "review_required"
+
+
+def _resolve_cluster_match_label(cluster: Dict[str, Any]) -> str:
+    """
+    Finding B-4: derives the persisted label for a cluster coming from either the full-scan engine
+    (``matchLabel``/``matchClassification``) or the legacy quick-scan path (which never emits one).
+
+    Fails CLOSED: a cluster with no explicit label is treated as review_required unless its
+    classification is exactly CONFIRMED_DUPLICATE and it carries no conflicting fields.
+    """
+    explicit = str(cluster.get("matchLabel") or "").strip().lower()
+    if explicit in (MATCH_LABEL_CONFIRMED, MATCH_LABEL_REVIEW_REQUIRED):
+        return explicit
+    if cluster.get("conflictingFields") or cluster.get("hardConflictReasons") or cluster.get("hardConflicts"):
+        return MATCH_LABEL_REVIEW_REQUIRED
+    classification = str(cluster.get("matchClassification") or "").strip().upper()
+    if classification == "CONFIRMED_DUPLICATE":
+        return MATCH_LABEL_CONFIRMED
+    return MATCH_LABEL_REVIEW_REQUIRED
 
 
 AVAILABLE_POLICIES = {
@@ -96,6 +125,8 @@ class BulkMergeItem:
         confidence_score: int,
         surviving_fields: Dict[str, Any],
         field_changes: Optional[List[Dict[str, Any]]] = None,
+        match_label: str = "review_required",
+        hard_conflicts: Optional[List[str]] = None,
     ):
         self.item_id = item_id
         self.cluster_id = cluster_id
@@ -105,6 +136,9 @@ class BulkMergeItem:
         self.confidence_score = confidence_score
         self.surviving_fields = surviving_fields
         self.field_changes = field_changes or []
+        # Finding B-4: the match *label* (not just the score) decides bulk eligibility.
+        self.match_label = str(match_label or "review_required")
+        self.hard_conflicts = list(hard_conflicts or [])
         self.status = "PENDING"  # PENDING, VALIDATING, RUNNING, RETRYING, SUCCESS, PARTIAL, UNCERTAIN, FAILED, SKIPPED
         self.retry_count = 0
         self.verification_status = "NOT_VERIFIED"
@@ -121,6 +155,8 @@ class BulkMergeItem:
             "victimRecordIds": self.victim_record_ids,
             "mergedVictimIds": self.merged_victim_ids,
             "confidenceScore": self.confidence_score,
+            "matchLabel": self.match_label,
+            "hardConflicts": self.hard_conflicts,
             "status": self.status,
             "retryCount": self.retry_count,
             "verificationStatus": self.verification_status,
@@ -275,6 +311,10 @@ class BulkMergeOrchestrator:
                     confidence_score=it["confidenceScore"],
                     surviving_fields=it.get("survivingFields") or {},
                     field_changes=it.get("fieldChanges") or [],
+                    # Fail closed on restore: a job persisted before Wave 2 has no label, and must
+                    # therefore come back as review_required rather than executable.
+                    match_label=it.get("matchLabel") or "review_required",
+                    hard_conflicts=it.get("hardConflicts") or [],
                 )
                 item.merged_victim_ids = it.get("mergedVictimIds") or []
                 item.status = it.get("status", "PENDING")
@@ -352,6 +392,7 @@ class BulkMergeOrchestrator:
         s_object_type: str,
         clusters: List[Dict[str, Any]],
         policy_name: str = "CONSERVATIVE_HIGH_CONFIDENCE",
+        describe_meta: Optional[Dict[str, Any]] = None,
     ) -> BulkMergeJob:
         policy = AVAILABLE_POLICIES.get(policy_name, AVAILABLE_POLICIES["CONSERVATIVE_HIGH_CONFIDENCE"])
         job_id = f"JOB-BULK-{hashlib.sha256(f'{org_id}_{s_object_type}_{time.time()}'.encode()).hexdigest()[:12]}"
@@ -365,10 +406,21 @@ class BulkMergeOrchestrator:
             if len(records) < 2:
                 continue
 
+            # Finding B-4: reject "review_required" clusters even when the score is 100. A bulk
+            # merge is unattended per-cluster, so a human must never be bypassed for a pair the
+            # matcher only flagged for review.
+            cluster_label = _resolve_cluster_match_label(c)
+            cluster_hard = list(c.get("hardConflicts") or c.get("hardConflictReasons") or [])
+            if cluster_label != policy.required_match_label or cluster_hard:
+                continue
+
             master_id = c.get("suggestedMasterId")
             if not master_id:
                 master_id, _ = FieldSurvivorshipEngine.select_suggested_master(
-                    records, strategy=policy.master_selection_strategy
+                    records,
+                    strategy=policy.master_selection_strategy,
+                    describe_meta=describe_meta,
+                    s_object_type=s_object_type,
                 )
             victims = [r.get("Id") for r in records if r.get("Id") and r.get("Id") != master_id]
             if not victims:
@@ -378,6 +430,7 @@ class BulkMergeOrchestrator:
                 records,
                 master_id,
                 conflict_strategy=policy.conflict_strategy,
+                describe_meta=describe_meta,
             )
 
             item = BulkMergeItem(
@@ -388,6 +441,8 @@ class BulkMergeOrchestrator:
                 confidence_score=conf,
                 surviving_fields=surv_plan["survivingFields"],
                 field_changes=surv_plan["fieldChanges"],
+                match_label=cluster_label,
+                hard_conflicts=cluster_hard,
             )
             items.append(item)
 
@@ -399,15 +454,15 @@ class BulkMergeOrchestrator:
     def approve_job(
         self,
         job_id: str,
-        user_confirmed: bool = True,
+        user_confirmed: bool = False,
         approved_by: Optional[str] = None,
         notes: Optional[str] = None,
     ) -> BulkMergeJob:
         job = self.jobs.get(job_id)
         if not job:
             raise KeyError(f"Job {job_id} not found")
-        if not user_confirmed:
-            raise PermissionError("Explicit user confirmation is required to approve bulk merge job")
+        if user_confirmed is not True:
+            raise PermissionError("Explicit user confirmation (userConfirmed=true) is required to approve bulk merge job")
         if job.status in (BulkJobStatus.CANCELLED, BulkJobStatus.COMPLETED):
             raise ValueError(f"Job {job_id} in terminal state {job.status.value} cannot be approved")
 
@@ -641,6 +696,18 @@ class BulkMergeOrchestrator:
                 )
                 return
 
+            # 1b. Finding B-4: the match label is a hard gate, independent of the score.
+            if item.match_label != job.policy.required_match_label or item.hard_conflicts:
+                item.status = "SKIPPED"
+                item.verification_status = "SKIPPED_REVIEW_REQUIRED"
+                item.error_message = (
+                    "Skipped: cluster is not a confirmed duplicate "
+                    f"(matchLabel={item.match_label}"
+                    + (f", hard conflicts: {', '.join(item.hard_conflicts)}" if item.hard_conflicts else "")
+                    + "). Bulk merge never processes review-required clusters."
+                )
+                return
+
             # 2. Live Salesforce pre-merge validation
             item.status = "VALIDATING"
             self._persist_job(job)
@@ -652,6 +719,9 @@ class BulkMergeOrchestrator:
                 item.duration_ms = int((time.time() - t0) * 1000)
                 item.executed_at = datetime.now(timezone.utc).isoformat()
                 self._record_audit_outcome(job, item, "FAILED", item.error_message)
+                if preflight.get("fatal"):
+                    job.error_summary = preflight.get("reason")
+                    job._pause_requested = True
                 return
 
             item.merged_victim_ids = list(preflight.get("alreadyMerged", []))
@@ -666,6 +736,7 @@ class BulkMergeOrchestrator:
 
         # 3. Execute with transient retry & uncertain-outcome verification
         attempt = 0
+        fields_patch_pending = bool(item.surviving_fields)
         while True:
             item.status = "RETRYING" if attempt > 0 else "RUNNING"
             item.retry_count = attempt
@@ -676,9 +747,10 @@ class BulkMergeOrchestrator:
                     s_object_type=job.s_object_type,
                     master_record_id=item.master_record_id,
                     secondary_record_ids=victims_to_merge,
-                    surviving_fields=item.surviving_fields if attempt == 0 else None,
+                    surviving_fields=item.surviving_fields if fields_patch_pending else None,
                     allow_mock=False,
                 )
+                fields_patch_pending = False
 
                 newly_merged = merge_res.get("mergedRecordIds") or victims_to_merge
                 for vid in newly_merged:
@@ -706,6 +778,9 @@ class BulkMergeOrchestrator:
                 for vid in mee.merged_so_far:
                     if vid not in item.merged_victim_ids:
                         item.merged_victim_ids.append(vid)
+                # Preserve surviving_fields on retry only if failure happened during master PATCH (before SOAP merge)
+                if mee.merged_so_far or "SOAP merge" in str(mee):
+                    fields_patch_pending = False
 
                 if mee.is_uncertain:
                     # Must query Salesforce state BEFORE any retry!

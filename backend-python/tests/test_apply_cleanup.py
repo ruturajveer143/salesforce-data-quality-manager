@@ -80,13 +80,19 @@ async def test_apply_cleanup_executes_live_patch_and_rejects_stale():
     async def fake_get_record(s_obj, rid, force_refresh=False):
         return {"001TESTCLEAN001": live_rec_1, "001TESTCLEAN002": live_rec_2}.get(rid)
 
-    mock_update = AsyncMock(return_value=True)
+    mock_bulk_update = AsyncMock(return_value={
+        "updatedCount": 1,
+        "failedCount": 0,
+        "batches": 1,
+        "results": [{"Id": "001TESTCLEAN001", "success": True, "errors": None}],
+    })
     recorded_txs = []
 
     with (
         patch.object(salesforce_oauth_service, "ensure_valid_access_token", new=AsyncMock(return_value="tok")),
         patch.object(salesforce_record_service, "get_record", side_effect=fake_get_record),
-        patch.object(salesforce_record_service, "update_record", new=mock_update),
+        # Wave 2 (F-4): cleanup writes are batched via sObject Collections, not per-record PATCH.
+        patch.object(salesforce_record_service, "update_records_bulk", new=mock_bulk_update),
         patch("app.api.proposals.persistent_audit_store.record_transaction", side_effect=lambda tx: recorded_txs.append(tx)),
     ):
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8080") as client:
@@ -109,10 +115,16 @@ async def test_apply_cleanup_executes_live_patch_and_rejects_stale():
             res = await client.post("/api/resolution/apply-cleanup?sObjectType=Account", json=payload, headers=headers)
             assert res.status_code == 200
             data = res.json()
-            assert data["status"] == "SUCCESS"
             assert data["recordsModifiedCount"] == 1
             assert data["fieldUpdatesCount"] == 1
             assert data["staleRejectedCount"] == 1
+            assert data["staleRejectedItems"][0]["reason"] == "CURRENT_VALUE_CHANGED"
             assert data["auditLogged"] is True
             assert data["operationId"].startswith("OP-CLEANUP-")
-            mock_update.assert_awaited_once_with("Account", "001TESTCLEAN001", {"Phone": "+14155550100"})
+            # Wave 1: one record was written and one rejected as stale, so the operation is partial.
+            assert data["status"] == "PARTIALLY_COMPLETED"
+            mock_bulk_update.assert_awaited_once_with(
+                "Account",
+                [{"Id": "001TESTCLEAN001", "fields": {"Phone": "+14155550100"}}],
+                max_per_call=200,
+            )

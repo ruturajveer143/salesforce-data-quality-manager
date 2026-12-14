@@ -43,6 +43,13 @@ from app.matching.normalizers import (
     NameStemmer,
     PhoneNormalizer,
 )
+from app.matching.placeholders import (
+    identifier_conflicts,
+    is_generic_website,
+    is_placeholder_email,
+    is_placeholder_phone,
+    person_name_conflict,
+)
 
 
 class MatchClassification:
@@ -50,6 +57,26 @@ class MatchClassification:
     POSSIBLE_DUPLICATE = "POSSIBLE_DUPLICATE"
     REVIEW_REQUIRED = "REVIEW_REQUIRED"
     NOT_DUPLICATE = "NOT_DUPLICATE"
+
+
+#: Machine-readable match labels consumed by the bulk-merge policy gate (Finding B-4).
+MATCH_LABEL_CONFIRMED = "confirmed"
+MATCH_LABEL_REVIEW_REQUIRED = "review_required"
+MATCH_LABEL_NOT_DUPLICATE = "not_duplicate"
+
+
+def _match_label_for(classification: str, hard_conflict_reasons: Optional[List[str]] = None) -> str:
+    """Maps a classification to the persisted ``matchLabel`` (hard conflicts always demote)."""
+    if hard_conflict_reasons:
+        # A hard conflict can never be "confirmed"; keep NOT_DUPLICATE pairs out of the queue too.
+        if classification == MatchClassification.NOT_DUPLICATE:
+            return MATCH_LABEL_NOT_DUPLICATE
+        return MATCH_LABEL_REVIEW_REQUIRED
+    if classification == MatchClassification.CONFIRMED_DUPLICATE:
+        return MATCH_LABEL_CONFIRMED
+    if classification == MatchClassification.NOT_DUPLICATE:
+        return MATCH_LABEL_NOT_DUPLICATE
+    return MATCH_LABEL_REVIEW_REQUIRED
 
 
 class MatchResult:
@@ -63,6 +90,7 @@ class MatchResult:
         matching_signals: List[str],
         conflicting_fields: Optional[List[str]] = None,
         responsible_fields: Optional[List[str]] = None,
+        hard_conflict_reasons: Optional[List[str]] = None,
     ):
         self.classification = classification
         self.confidence_score = max(0, min(100, confidence_score))
@@ -72,11 +100,21 @@ class MatchResult:
         self.matching_signals = matching_signals or []
         self.conflicting_fields = conflicting_fields or []
         self.responsible_fields = responsible_fields or []
+        self.hard_conflict_reasons = hard_conflict_reasons or []
         self.combined_match_reasons = self.positive_reasons + self.negative_reasons
 
     @property
     def is_duplicate_or_review_candidate(self) -> bool:
         return self.classification != MatchClassification.NOT_DUPLICATE
+
+    @property
+    def match_label(self) -> str:
+        """'confirmed' only for a clean CONFIRMED_DUPLICATE with zero hard conflicts (B-4)."""
+        return _match_label_for(self.classification, self.hard_conflict_reasons)
+
+    @property
+    def has_hard_conflict(self) -> bool:
+        return bool(self.hard_conflict_reasons)
 
 
 class RapidIdentityMatcher:
@@ -357,8 +395,42 @@ class RapidIdentityMatcher:
         else:
             domain2 = _dom(website2, email2)
 
+        # ---- Findings D-1 / D-2: strip placeholder signals BEFORE any scoring ----------
+        # Placeholder / junk values carry no identity evidence. They are dropped here (not merely
+        # penalised) so a shared "0000000000" phone or "noreply@acme.com" mailbox can never build
+        # a duplicate group, and so a junk value can never masquerade as a *conflict* either.
+        placeholder_notes: List[str] = []
+        if phone1 and is_placeholder_phone(phone1):
+            placeholder_notes.append(f"Placeholder phone ignored: '{phone1}'")
+            phone1 = ""
+        if phone2 and is_placeholder_phone(phone2):
+            placeholder_notes.append(f"Placeholder phone ignored: '{phone2}'")
+            phone2 = ""
+        if email1 and is_placeholder_email(email1):
+            placeholder_notes.append(f"Placeholder email ignored: '{email1}'")
+            email1 = ""
+        if email2 and is_placeholder_email(email2):
+            placeholder_notes.append(f"Placeholder email ignored: '{email2}'")
+            email2 = ""
+        if website1 and is_generic_website(website1):
+            placeholder_notes.append(f"Generic website ignored: '{website1}'")
+            website1 = ""
+        if website2 and is_generic_website(website2):
+            placeholder_notes.append(f"Generic website ignored: '{website2}'")
+            website2 = ""
+        exact_email_matched = bool(email1 and email2 and email1 == email2)
+        if not email1 or not email2:
+            # Recompute the domain views so a stripped placeholder email cannot keep anchoring a
+            # corporate-domain match through the pre-extracted feature tuple.
+            domain1 = _dom(website1, email1)
+            domain2 = _dom(website2, email2)
+        if is_generic_website(domain1):
+            domain1 = ""
+        if is_generic_website(domain2):
+            domain2 = ""
+
         pos_reasons: List[str] = []
-        neg_reasons: List[str] = []
+        neg_reasons: List[str] = [] + placeholder_notes
         signals: List[str] = []
         compared_fields: List[Dict[str, Any]] = []
         negative_evidence: List[Dict[str, Any]] = []
@@ -375,7 +447,6 @@ class RapidIdentityMatcher:
         conflicting_identity = False
         conflicting_fields_list: List[str] = []
         responsible_fields_list: List[str] = []
-        exact_email_matched = bool(email1 and email2 and email1 == email2)
 
         def _mark_conflict_field(label: str) -> None:
             if label and label not in conflicting_fields_list:
@@ -640,8 +711,18 @@ class RapidIdentityMatcher:
             })
 
         # 2. Phone Matching via Digits & E.164
-        digits1 = t1[CF_PHONE_DIGITS] if t1 is not None else (pre1[5] if pre1 is not None else PhoneNormalizer.clean_digits(phone1))
-        digits2 = t2[CF_PHONE_DIGITS] if t2 is not None else (pre2[5] if pre2 is not None else PhoneNormalizer.clean_digits(phone2))
+        # Placeholder phones were blanked above; the pre-extracted feature tuple would otherwise
+        # still hand back the junk digits and let "0000000000" score as an exact phone match.
+        digits1 = (
+            ""
+            if not phone1
+            else (t1[CF_PHONE_DIGITS] if t1 is not None else (pre1[5] if pre1 is not None else PhoneNormalizer.clean_digits(phone1)))
+        )
+        digits2 = (
+            ""
+            if not phone2
+            else (t2[CF_PHONE_DIGITS] if t2 is not None else (pre2[5] if pre2 is not None else PhoneNormalizer.clean_digits(phone2)))
+        )
         phone_field_name = phone_f1 or phone_f2 or "Phone"
         if phone_f1:
             evaluated_api_fields.add(phone_f1.lower())
@@ -1262,6 +1343,65 @@ class RapidIdentityMatcher:
                     })
                 seen_ignored.add(kl)
 
+        # ---- Findings D-1 / D-2: identity-based hard conflicts ---------------------------------
+        # These are checked explicitly (rather than inferred from fuzzy name similarity) because a
+        # shared phone/address is exactly the case that would otherwise carry a wrong-person pair
+        # over the "confirmed" line.
+        hard_conflict_reasons: List[str] = []
+        person_conflict, person_fields = person_name_conflict(
+            work_r1, work_r2, s_object_type=None, describe_meta=describe_meta
+        )
+        if person_conflict:
+            conflicting_identity = True
+            hard_conflict_reasons.append(
+                f"Different first names on the same household/surname ('{work_r1.get('FirstName')}' vs "
+                f"'{work_r2.get('FirstName')}') — never auto-merged"
+            )
+            _mark_conflict_field("FirstName")
+            if want_notes:
+                neg_reasons.append(hard_conflict_reasons[-1])
+                if _build_explanation:
+                    negative_evidence.append({
+                        "fieldName": "FirstName",
+                        "fieldLabel": "First Name",
+                        "reason": hard_conflict_reasons[-1],
+                        "penaltyPoints": 0,
+                        "isHardConflict": True,
+                    })
+
+        ident_conflict, ident_fields = identifier_conflicts(work_r1, work_r2, describe_meta=describe_meta)
+        if ident_conflict:
+            conflicting_identity = True
+            hard_conflict_reasons.append(
+                f"Conflicting unique business identifier(s): {', '.join(ident_fields)} — distinct records by definition"
+            )
+            for _f in ident_fields:
+                _mark_conflict_field(_f)
+            if want_notes:
+                neg_reasons.append(hard_conflict_reasons[-1])
+                if _build_explanation:
+                    negative_evidence.append({
+                        "fieldName": ident_fields[0] if ident_fields else "Identifier",
+                        "fieldLabel": ", ".join(ident_fields),
+                        "reason": hard_conflict_reasons[-1],
+                        "penaltyPoints": 0,
+                        "isHardConflict": True,
+                    })
+
+        # A shared email/website DOMAIN alone is weak corporate evidence, never a person/company
+        # identity proof: it may raise confidence but can never reach "confirmed" on its own.
+        domain_only_evidence = bool(
+            (domain1 and domain1 == domain2)
+            and not exact_email_matched
+            and not (phone1 and phone2 and digits1 and digits2 and digits1[-10:] == digits2[-10:])
+            and (name_sim < 0.85)
+            and not (addr1 and addr2 and fuzz.token_sort_ratio(addr1, addr2) / 100.0 >= 0.85)
+        )
+        if domain_only_evidence:
+            hard_conflict_reasons.append(
+                "Shared email/website domain alone is not identity proof (no strong name, phone or address agreement)"
+            )
+
         raw_score = positive_total - penalty_total
         if _build_explanation:
             matched_strong_fields = sum(
@@ -1270,10 +1410,21 @@ class RapidIdentityMatcher:
             )
         score_cap = 100
         cap_reason = None
-        if conflicting_identity:
+        if person_conflict or ident_conflict:
+            # Hard conflict: must never auto-merge, regardless of how many other fields agree.
+            score_cap = 49
+            if _build_explanation:
+                cap_reason = (
+                    f"Capped at 49/100 by a hard identity conflict ({', '.join(hard_conflict_reasons)})"
+                )
+        elif conflicting_identity:
             score_cap = 69
             if _build_explanation:
                 cap_reason = f"Capped at 69/100 due to conflicting identity fields ({', '.join(conflicting_fields_list)})"
+        elif domain_only_evidence:
+            score_cap = 79
+            if _build_explanation:
+                cap_reason = "Capped below 80/100: a shared email/website domain alone never confirms a duplicate"
         elif single_field_mode:
             score_cap = 79
             if _build_explanation:
@@ -1285,7 +1436,10 @@ class RapidIdentityMatcher:
 
         final_score = max(0, min(score_cap, raw_score))
 
-        if conflicting_identity or conflicting_suffix or conflicting_geo:
+        if person_conflict or ident_conflict:
+            # Never CONFIRMED, and not even a review candidate when the fields contradict each other.
+            classification = MatchClassification.NOT_DUPLICATE
+        elif conflicting_identity or conflicting_suffix or conflicting_geo:
             if final_score >= 45:
                 classification = MatchClassification.REVIEW_REQUIRED
             else:
@@ -1308,6 +1462,7 @@ class RapidIdentityMatcher:
             matching_signals=signals,
             conflicting_fields=conflicting_fields_list,
             responsible_fields=responsible_fields_list,
+            hard_conflict_reasons=hard_conflict_reasons,
         )
 
         if not _build_explanation:
@@ -1328,6 +1483,9 @@ class RapidIdentityMatcher:
             "selectedFieldsUsed": selected_norm or [],
             "responsibleFields": responsible_fields_list,
             "conflictingFields": conflicting_fields_list,
+            "hardConflictReasons": hard_conflict_reasons,
+            "placeholderSignalsIgnored": placeholder_notes,
+            "matchLabel": _match_label_for(classification),
             "comparedFields": compared_fields,
             "negativeEvidence": negative_evidence,
             "ignoredFields": ignored_fields,

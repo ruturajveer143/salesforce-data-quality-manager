@@ -137,8 +137,20 @@ def test_survivorship_excludes_read_only_calculated_and_system_fields():
         },
     ]
 
-    # Business fields on custom object still match accurately!
+    # Wave 2 (D-2): Milestone_Code__c is an autoNumber identifier and the two records carry
+    # different values (PM-001 vs PM-002), so they can never be the same record. The pair must
+    # NOT cluster as a confirmed duplicate even though every business field agrees.
     clusters = DuplicateClusteringEngine.cluster_records(records, "Project_Milestone__c", describe_meta=describe_pm)
+    assert clusters == []
+
+    # Business fields on a custom object still match accurately when the identifiers agree.
+    same_identifier_records = [
+        {**records[0], "Milestone_Code__c": "PM-001"},
+        {**records[1], "Milestone_Code__c": "PM-001"},
+    ]
+    clusters = DuplicateClusteringEngine.cluster_records(
+        same_identifier_records, "Project_Milestone__c", describe_meta=describe_pm
+    )
     assert len(clusters) == 1
     assert clusters[0]["confidenceScore"] >= 85
 
@@ -255,7 +267,7 @@ async def test_dynamic_cross_org_discovery_and_strict_metadata_isolation():
         oauth_token_storage.authorized_orgs.pop("00D_CROSS_ORG_B", None)
         salesforce_record_service.clear_cache(org_id="00D_CROSS_ORG_A")
         salesforce_record_service.clear_cache(org_id="00D_CROSS_ORG_B")
-        oauth_token_storage.set_active_org_id(orig_active or "00Dak000018GKPAEA4")
+        oauth_token_storage.set_active_org_id(orig_active or "00D000000000001AAA")
 
 
 @pytest.mark.anyio
@@ -305,6 +317,11 @@ async def test_custom_object_consolidation_reparents_children_and_filters_readon
         delete_calls.append(url)
         return httpx.Response(204)
 
+    # Wave 2 (D-2): custom consolidation now requires an operator-configured matching field set.
+    from app.matching.matching_config import set_custom_object_matching_fields
+
+    set_custom_object_matching_fields({"Project_Milestone__c": ["Name", "Contact_Email__c"]})
+
     try:
         salesforce_record_service.describe_cache["00D_SANDBOX_CUST:Project_Milestone__c"] = describe_pm
         with patch.object(httpx.AsyncClient, "get", new=fake_get), \
@@ -338,7 +355,7 @@ async def test_custom_object_consolidation_reparents_children_and_filters_readon
     finally:
         oauth_token_storage.authorized_orgs.pop("00D_SANDBOX_CUST", None)
         salesforce_record_service.clear_cache(org_id="00D_SANDBOX_CUST")
-        oauth_token_storage.set_active_org_id(orig_active or "00Dak000018GKPAEA4")
+        oauth_token_storage.set_active_org_id(orig_active or "00D000000000001AAA")
 
 
 def test_audit_conversion_and_history_fields_excluded():
@@ -409,7 +426,7 @@ async def test_resolve_lookup_names_batches_soql_and_uses_nested_and_cache():
     finally:
         oauth_token_storage.authorized_orgs.pop("00D_LOOKUP_TEST", None)
         salesforce_record_service.clear_cache(org_id="00D_LOOKUP_TEST")
-        oauth_token_storage.set_active_org_id(orig_active or "00Dak000018GKPAEA4")
+        oauth_token_storage.set_active_org_id(orig_active or "00D000000000001AAA")
 
 
 def test_dynamic_pair_completeness_excludes_system_calculated_and_uses_describe_schema():
@@ -557,4 +574,4 @@ async def test_match_explain_reconciles_score_and_excludes_system_fields():
     finally:
         oauth_token_storage.authorized_orgs.pop("00D_EXPLAIN_TEST", None)
         salesforce_record_service.clear_cache(org_id="00D_EXPLAIN_TEST")
-        oauth_token_storage.set_active_org_id(orig_active or "00Dak000018GKPAEA4")
+        oauth_token_storage.set_active_org_id(orig_active or "00D000000000001AAA")

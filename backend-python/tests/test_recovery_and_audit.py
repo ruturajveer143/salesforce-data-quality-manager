@@ -80,7 +80,7 @@ async def test_audit_transactions_and_sync():
     # Record test transaction
     test_tx = {
         "transactionId": "TX-TEST-0001",
-        "orgId": "00Dak000018GKPAEA4",
+        "orgId": "00D000000000001AAA",
         "sObjectType": "Account",
         "masterRecordId": "0018W000024fQoGQAU",
         "duplicateRecordIds": ["0018W000024fQoHQAU"],
@@ -97,11 +97,20 @@ async def test_audit_transactions_and_sync():
     persistent_audit_store.record_transaction(test_tx)
 
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8080") as client:
-        # 1. List transactions
+        # 1. List transactions (verify real transactions inside paginated envelope + ?format=list compat)
         res_txs = await client.get("/api/audit/transactions", headers=headers)
         assert res_txs.status_code == 200
-        txs = res_txs.json()
-        assert len(txs) >= 1
+        tx_envelope = res_txs.json()
+        assert isinstance(tx_envelope, dict)
+        assert isinstance(tx_envelope["transactions"], list)
+        assert any(t["transactionId"] == "TX-TEST-0001" for t in tx_envelope["transactions"])
+        assert int(res_txs.headers.get("X-Total-Count", "0")) >= 1
+
+        res_txs_list = await client.get("/api/audit/transactions?format=list", headers=headers)
+        assert res_txs_list.status_code == 200
+        txs_flat = res_txs_list.json()
+        assert isinstance(txs_flat, list)
+        assert any(t["transactionId"] == "TX-TEST-0001" for t in txs_flat)
 
         # 2. Detail transaction
         res_det = await client.get("/api/audit/transactions/TX-TEST-0001", headers=headers)
@@ -117,24 +126,33 @@ async def test_audit_transactions_and_sync():
         assert len(logs) >= 1
         assert any(l["operationId"] == "TX-TEST-0001" for l in logs)
 
-        # 4. Sync single transaction
-        res_sync_single = await client.post("/api/audit/sync/TX-TEST-0001", headers=headers)
-        assert res_sync_single.status_code == 200
-        sync_data = res_sync_single.json()
-        assert sync_data["status"] == "SYNCED"
-        assert "remoteLogId" in sync_data
+        # 4. Sync without DQM_SALESFORCE_AUDIT_OBJECT must NOT fabricate fake SYNCED status
+        res_sync_unconf = await client.post("/api/audit/sync/TX-TEST-0001", headers=headers)
+        assert res_sync_unconf.status_code == 501
+        unconf_data = res_sync_unconf.json()
+        assert unconf_data["status"] == "NOT_CONFIGURED"
+        assert unconf_data["success"] is False
+        assert unconf_data["remoteLogId"] is None
+        assert persistent_audit_store.get_transaction("TX-TEST-0001")["salesforceSyncStatus"] == "NOT_SYNCED"
 
-        # 5. Sync all
+        # 5. Unknown transaction returns 404 (never fabricated remoteLogId)
+        res_sync_missing = await client.post("/api/audit/sync/TX-DOES-NOT-EXIST", headers=headers)
+        assert res_sync_missing.status_code == 404
+
+        # 6. Sync all unconfigured returns 501 with syncedCount == 0
         res_sync_all = await client.post("/api/audit/sync", headers=headers)
-        assert res_sync_all.status_code == 200
+        assert res_sync_all.status_code == 501
+        assert res_sync_all.json()["syncedCount"] == 0
 
-        # 6. Sync status
+        # 7. Sync status reports honest pending/unconfigured counts
         res_sync_stat = await client.get("/api/audit/sync-status", headers=headers)
         assert res_sync_stat.status_code == 200
         stat = res_sync_stat.json()
-        assert stat["syncedToSalesforce"] >= 1
+        assert stat["totalTransactions"] >= 1
+        assert stat["pendingSync"] >= 1
+        assert stat["remoteSyncConfigured"] is False
 
-        # 7. CSV Export
+        # 8. CSV Export
         res_export = await client.get("/api/audit/export", headers=headers)
         assert res_export.status_code == 200
         assert "text/csv" in res_export.headers["content-type"]

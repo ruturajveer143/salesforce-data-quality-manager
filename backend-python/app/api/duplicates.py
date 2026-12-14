@@ -49,6 +49,7 @@ async def _ensure_object_scanned(
     s_object_type: str,
     default_region: str = "US",
     force_refresh: bool = False,
+    enforce_explicit_country_code: bool = False,
     blocking_config: Optional[BlockingConfig] = None,
     selected_fields: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
@@ -93,8 +94,11 @@ async def _ensure_object_scanned(
     )
     records = res.get("records", [])
 
-    # Seed offline/mock sample fixture records ONLY when disconnected or mock fixture org
-    if not records and (not active or active.is_mock):
+    # Seed offline/mock sample fixture records ONLY in development (DQM_DEV_MODE=1) and only when
+    # disconnected or pointed at a mock fixture org (Wave 2 / X-1: never in a production install).
+    from app.core.config import settings as _settings
+
+    if not records and (not active or active.is_mock) and _settings.dev_mode:
         if canonical == "Account":
             records = [
                 {
@@ -228,7 +232,13 @@ async def _ensure_object_scanned(
         block_stats["eligibleMatchingFields"] = [f["name"] for f in eligible_fields] if eligible_fields else []
         block_stats["selectedFieldsUsed"] = selected_norm
 
-    issues = DataQualityEngine.audit_quality_issues(records, canonical, default_region)
+    issues = DataQualityEngine.audit_quality_issues(
+        records,
+        canonical,
+        default_region,
+        describe_meta=describe_meta,
+        enforce_explicit_country_code=enforce_explicit_country_code,
+    )
 
     SCAN_CLUSTERS_CACHE[cache_key] = clusters
     SCAN_ISSUES_CACHE[cache_key] = issues
@@ -249,6 +259,7 @@ async def scan_salesforce_records(request: Request):
     s_object_type = "Account"
     default_region = "US"
     force_refresh = True
+    enforce_explicit = False
     blocking_cfg = None
     selected_fields: Optional[List[str]] = None
 
@@ -256,6 +267,7 @@ async def scan_salesforce_records(request: Request):
         body = await request.json()
         s_object_type = body.get("sObjectType") or "Account"
         default_region = body.get("defaultRegion") or "US"
+        enforce_explicit = bool(body.get("enforceExplicitCountryCode"))
         if "forceRefresh" in body:
             force_refresh = bool(body.get("forceRefresh"))
         if isinstance(body.get("selectedFields"), list):
@@ -271,6 +283,7 @@ async def scan_salesforce_records(request: Request):
         s_object_type,
         default_region,
         force_refresh,
+        enforce_explicit_country_code=enforce_explicit,
         blocking_config=blocking_cfg,
         selected_fields=selected_fields,
     )
@@ -303,6 +316,7 @@ async def get_duplicates_for_object(
     s_object_type: str,
     source: Optional[str] = Query(None),
     default_region: str = Query("US", alias="defaultRegion"),
+    enforce_explicit_country_code: bool = Query(False, alias="enforceExplicitCountryCode"),
     selected_fields: Optional[str] = Query(None, alias="selectedFields"),
 ):
     parsed_fields: Optional[List[str]] = None
@@ -312,6 +326,7 @@ async def get_duplicates_for_object(
         s_object_type,
         default_region,
         force_refresh=False,
+        enforce_explicit_country_code=enforce_explicit_country_code,
         selected_fields=parsed_fields,
     )
     return data["clusters"]
@@ -367,18 +382,37 @@ async def explain_duplicate_match(request: Request):
         describe_meta = None
 
     active = oauth_token_storage.get_active_authorization()
-    org_id = active.org_id if active else "DISCONNECTED"
-    cache_key = f"{org_id}:{canonical}"
+    if scan_id and not active:
+        return JSONResponse(
+            status_code=401,
+            content={"error": "Salesforce organization is not connected", "code": "NOT_CONNECTED"},
+        )
+    org_id = active.org_id if active else None
+    cache_key = f"{org_id}:{canonical}" if org_id else None
     cluster_conf = None
 
-    cached_clusters = SCAN_CLUSTERS_CACHE.get(cache_key) or []
-    matched_cluster = next((c for c in cached_clusters if cluster_id and c.get("clusterId") == cluster_id), None)
-    if matched_cluster is None and scan_id and cluster_id:
+    matched_cluster = None
+    if scan_id and cluster_id:
+        owned_job = _get_owned_scan_job(str(scan_id))
+        if not owned_job:
+            return JSONResponse(
+                status_code=404,
+                content={"error": f"Scan job '{scan_id}' not found", "code": "SCAN_JOB_NOT_FOUND"},
+            )
+        job_sobj = owned_job.get("sObjectType")
+        if job_sobj and salesforce_record_service.canonicalize_object(str(job_sobj)) != canonical:
+            return JSONResponse(
+                status_code=400,
+                content={"error": f"Scan job '{scan_id}' is for {job_sobj}, not {canonical}", "code": "SCAN_OBJECT_MISMATCH"},
+            )
         try:
             from app.scanning.job_manager import scan_job_manager
             matched_cluster = scan_job_manager.get_cluster(str(scan_id), str(cluster_id))
         except Exception:
             matched_cluster = None
+    elif cache_key and cluster_id:
+        cached_clusters = SCAN_CLUSTERS_CACHE.get(cache_key) or []
+        matched_cluster = next((c for c in cached_clusters if c.get("clusterId") == cluster_id), None)
     if matched_cluster:
         cluster_conf = matched_cluster.get("confidenceScore")
         rec_map = {r.get("Id"): r for r in matched_cluster.get("records", []) if r.get("Id")}
@@ -395,7 +429,7 @@ async def explain_duplicate_match(request: Request):
     selected_fields = normalize_selected_fields(body.get("selectedFields"))
     if selected_fields is None and matched_cluster and matched_cluster.get("selectedFieldsUsed"):
         selected_fields = normalize_selected_fields(matched_cluster.get("selectedFieldsUsed"))
-    elif selected_fields is None and SCAN_SELECTED_FIELDS_CACHE.get(cache_key):
+    elif selected_fields is None and cache_key and SCAN_SELECTED_FIELDS_CACHE.get(cache_key):
         selected_fields = normalize_selected_fields(SCAN_SELECTED_FIELDS_CACHE.get(cache_key))
 
     result, explanation = RapidIdentityMatcher.evaluate_detailed(
@@ -421,53 +455,150 @@ async def explain_duplicate_match(request: Request):
 async def get_quality_issues_previews(
     s_object_type: str,
     source: Optional[str] = Query(None),
-    default_region: str = Query("US", alias="defaultRegion")
+    default_region: str = Query("US", alias="defaultRegion"),
+    enforce_explicit_country_code: bool = Query(False, alias="enforceExplicitCountryCode"),
 ):
-    data = await _ensure_object_scanned(s_object_type, default_region, force_refresh=False)
+    data = await _ensure_object_scanned(
+        s_object_type,
+        default_region,
+        force_refresh=False,
+        enforce_explicit_country_code=enforce_explicit_country_code,
+    )
     return data["issues"]
 
 
-@router.get("/api/quality/intelligence")
-async def get_overall_quality_intelligence():
-    data = await _ensure_object_scanned("Account")
-    records = data.get("records", [])
-    clusters = data.get("clusters", [])
-    issues = data.get("issues", [])
-    return DataQualityEngine.calculate_quality_intelligence(records, clusters, issues)
+SAMPLE_SCAN_LIMIT = 200
+SAMPLE_BADGE = "Sample (Oldest 200 Records)"
+COMPLETED_SCAN_STATES = ("COMPLETED", "COMPLETED_WITH_WARNINGS")
 
 
-@router.get("/api/quality/intelligence/{s_object_type}")
-async def get_object_quality_intelligence(s_object_type: str):
-    data = await _ensure_object_scanned(s_object_type)
-    records = data.get("records", [])
-    clusters = data.get("clusters", [])
-    issues = data.get("issues", [])
-    return DataQualityEngine.calculate_quality_intelligence(records, clusters, issues)
+def _latest_completed_full_scan(org_id: Optional[str], canonical: Optional[str]) -> Optional[Dict[str, Any]]:
+    """
+    Finding F-3: the dashboard is backed by the most recent *completed full scan* for the active
+    object, never by a hardcoded Account sample and never by the legacy 200-record quick scan.
+    """
+    if not org_id or not canonical:
+        return None
+    try:
+        from app.scanning.job_manager import scan_job_manager
+
+        jobs = scan_job_manager.list_jobs(org_id=org_id) or []
+    except Exception:
+        return None
+    target = canonical.strip().lower()
+    for job in jobs:  # list_jobs is newest-first
+        if str(job.get("sObjectType") or "").strip().lower() != target:
+            continue
+        if str(job.get("state") or "").upper() not in COMPLETED_SCAN_STATES:
+            continue
+        return job
+    return None
 
 
-@router.get("/api/dashboard/stats")
-async def get_dashboard_stats():
+def _resolve_dashboard_object(requested: Optional[str]) -> str:
+    """Resolves the object a dashboard request is about, defaulting to the active object (never a
+    hardcoded Account when the client already told us which object it is looking at)."""
+    if requested and str(requested).strip():
+        return salesforce_record_service.canonicalize_object(requested)
+    try:
+        from app.scanning.job_manager import scan_job_manager
+
+        active = oauth_token_storage.get_active_authorization()
+        org_id = active.org_id if (active and active.org_id) else None
+        if org_id:
+            for job in scan_job_manager.list_jobs(org_id=org_id) or []:
+                if str(job.get("state") or "").upper() in COMPLETED_SCAN_STATES and job.get("sObjectType"):
+                    return salesforce_record_service.canonicalize_object(job["sObjectType"])
+    except Exception:
+        pass
+    return "Account"
+
+
+async def _dashboard_payload(s_object_type: Optional[str] = None) -> Dict[str, Any]:
+    canonical = _resolve_dashboard_object(s_object_type)
     active = oauth_token_storage.get_active_authorization()
     active_org_id = active.org_id if active else None
-    env = active.environment if active else "DISCONNECTED"
 
-    data = await _ensure_object_scanned("Account")
+    job = _latest_completed_full_scan(active_org_id, canonical)
+    if job:
+        from app.scanning.job_manager import scan_job_manager
+
+        scan_id = job.get("scanId")
+        try:
+            stats = scan_job_manager.get_stats(scan_id)
+        except Exception:
+            stats = {}
+        try:
+            quality = scan_job_manager.get_quality_previews(scan_id)
+        except Exception:
+            quality = {}
+        clusters = scan_job_manager.get_all_clusters(scan_id) if scan_id else []
+        records_processed = int(stats.get("recordsProcessed") or stats.get("recordsRetrieved") or 0)
+        total_expected = int(stats.get("totalExpectedRecords") or records_processed or 0)
+        # Only a scan that actually covered the whole object counts as a "full scan".
+        is_full = total_expected == 0 or records_processed >= total_expected
+        if is_full:
+            intel = DataQualityEngine.calculate_quality_intelligence(
+                [], clusters, (quality.get("previews") or [])
+            )
+            return {
+                "activeOrgId": active_org_id,
+                "environment": active.environment if active else "DISCONNECTED",
+                "sObjectType": canonical,
+                "source": "FULL_SCAN",
+                "scanId": scan_id,
+                "scanCompletedAt": job.get("completedAt") or job.get("updatedAt"),
+                "isSample": False,
+                "sampleLimit": None,
+                "sampleBadge": None,
+                "totalRecordsScanned": records_processed,
+                "duplicateClusters": int(stats.get("duplicateGroupsFound") or len(clusters)),
+                "qualityIssuesCount": int(stats.get("qualityIssuesFound") or quality.get("totalCount") or 0),
+                "overallQualityScore": intel["overallScore"],
+                "completenessScore": intel["completenessScore"],
+                "uniquenessScore": intel["uniquenessScore"],
+            }
+
+    # Fallback: the bounded 200-record sample. Explicitly labelled so it is never mistaken for a
+    # full-population result.
+    data = await _ensure_object_scanned(canonical)
     clusters = data.get("clusters", [])
     issues = data.get("issues", [])
     records = data.get("records", [])
-
     intel = DataQualityEngine.calculate_quality_intelligence(records, clusters, issues)
-
     return {
         "activeOrgId": active_org_id,
-        "environment": env,
+        "environment": active.environment if active else "DISCONNECTED",
+        "sObjectType": canonical,
+        "source": "SAMPLE",
+        "scanId": None,
+        "scanCompletedAt": None,
+        "isSample": True,
+        "sampleLimit": SAMPLE_SCAN_LIMIT,
+        "sampleBadge": SAMPLE_BADGE,
         "totalRecordsScanned": intel["totalRecords"],
         "duplicateClusters": len(clusters),
         "qualityIssuesCount": len(issues),
         "overallQualityScore": intel["overallScore"],
         "completenessScore": intel["completenessScore"],
-        "uniquenessScore": intel["uniquenessScore"]
+        "uniquenessScore": intel["uniquenessScore"],
     }
+
+
+@router.get("/api/quality/intelligence")
+async def get_overall_quality_intelligence(sObjectType: Optional[str] = Query(None, alias="sObjectType")):
+    payload = await _dashboard_payload(sObjectType)
+    return payload
+
+
+@router.get("/api/quality/intelligence/{s_object_type}")
+async def get_object_quality_intelligence(s_object_type: str):
+    return await _dashboard_payload(s_object_type)
+
+
+@router.get("/api/dashboard/stats")
+async def get_dashboard_stats(sObjectType: Optional[str] = Query(None, alias="sObjectType")):
+    return await _dashboard_payload(sObjectType)
 
 
 # =========================================================================
@@ -487,8 +618,9 @@ async def get_salesforce_api_usage():
 async def list_scan_jobs():
     from app.scanning.job_manager import scan_job_manager
     active = oauth_token_storage.get_active_authorization()
-    org_id = active.org_id if active else None
-    return {"jobs": scan_job_manager.list_jobs(org_id=org_id)}
+    if not active or not active.org_id:
+        return {"jobs": []}
+    return {"jobs": scan_job_manager.list_jobs(org_id=active.org_id)}
 
 
 @router.post("/api/scan/jobs")
@@ -501,6 +633,7 @@ async def create_scan_job(request: Request):
 
     s_object_type = body.get("sObjectType") or body.get("objectName") or "Account"
     default_region = body.get("defaultRegion") or "US"
+    enforce_explicit = bool(body.get("enforceExplicitCountryCode"))
     selected_fields = normalize_selected_fields(body.get("selectedFields")) if isinstance(body.get("selectedFields"), list) else None
     blocking_strategies = body.get("blockingStrategies") if isinstance(body.get("blockingStrategies"), list) else None
     max_block_size = int(body.get("maxBlockSize") or 50)
@@ -510,13 +643,19 @@ async def create_scan_job(request: Request):
     max_records = int(body["maxRecords"]) if body.get("maxRecords") else None
 
     active = oauth_token_storage.get_active_authorization()
-    org_id = body.get("orgId") or (active.org_id if active else "DISCONNECTED")
+    if not active or not active.org_id:
+        return JSONResponse(
+            status_code=401,
+            content={"error": "Salesforce organization is not connected", "code": "NOT_CONNECTED"},
+        )
+    org_id = active.org_id
 
     try:
         job = scan_job_manager.start_job(
             s_object_type=s_object_type,
             org_id=org_id,
             default_region=default_region,
+            enforce_explicit_country_code=enforce_explicit,
             selected_fields=selected_fields,
             blocking_strategies=blocking_strategies,
             max_block_size=max_block_size,
@@ -532,10 +671,24 @@ async def create_scan_job(request: Request):
         return JSONResponse(status_code=500, content={"error": str(exc)})
 
 
-@router.get("/api/scan/jobs/{scan_id}")
-async def get_scan_job_status(scan_id: str):
+def _get_owned_scan_job(scan_id: str) -> Optional[Dict[str, Any]]:
+    """Enforces active-org isolation for background scan jobs (fails closed when disconnected)."""
+    active = oauth_token_storage.get_active_authorization()
+    if not active or not active.org_id:
+        return None
     from app.scanning.job_manager import scan_job_manager
     job = scan_job_manager.get_job(scan_id)
+    if not job:
+        return None
+    job_org = job.get("orgId")
+    if not job_org or job_org == "DISCONNECTED" or job_org != active.org_id:
+        return None
+    return job
+
+
+@router.get("/api/scan/jobs/{scan_id}")
+async def get_scan_job_status(scan_id: str):
+    job = _get_owned_scan_job(scan_id)
     if not job:
         return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     return job
@@ -544,6 +697,8 @@ async def get_scan_job_status(scan_id: str):
 @router.post("/api/scan/jobs/{scan_id}/cancel")
 async def cancel_scan_job(scan_id: str):
     from app.scanning.job_manager import scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     job = await scan_job_manager.cancel_job(scan_id)
     if not job:
         return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
@@ -554,6 +709,8 @@ async def cancel_scan_job(scan_id: str):
 async def resume_scan_job(scan_id: str, request: Request):
     from app.scanning.api_limit_guard import SalesforceLimitExceededError
     from app.scanning.job_manager import ScanJobConflictError, scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     try:
         body = await request.json()
     except Exception:
@@ -575,6 +732,8 @@ async def resume_scan_job(scan_id: str, request: Request):
 @router.delete("/api/scan/jobs/{scan_id}")
 async def cleanup_scan_job(scan_id: str):
     from app.scanning.job_manager import ScanJobConflictError, scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan workspace '{scan_id}' not found"})
     try:
         ok = scan_job_manager.cleanup_job(scan_id)
         if not ok:
@@ -594,6 +753,8 @@ async def get_scan_job_results(
     classification: Optional[str] = Query(None),
 ):
     from app.scanning.job_manager import scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     try:
         return scan_job_manager.get_results_page(
             scan_id=scan_id,
@@ -614,6 +775,8 @@ async def get_scan_job_records(
     page_size: int = Query(50, ge=1, le=200, alias="pageSize"),
 ):
     from app.scanning.job_manager import scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     try:
         return scan_job_manager.get_records_page(scan_id=scan_id, page=page, page_size=page_size)
     except FileNotFoundError:
@@ -623,6 +786,8 @@ async def get_scan_job_records(
 @router.get("/api/scan/jobs/{scan_id}/quality")
 async def get_scan_job_quality(scan_id: str):
     from app.scanning.job_manager import scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     try:
         return scan_job_manager.get_quality_previews(scan_id)
     except FileNotFoundError:
@@ -632,6 +797,8 @@ async def get_scan_job_quality(scan_id: str):
 @router.get("/api/scan/jobs/{scan_id}/stats")
 async def get_scan_job_stats(scan_id: str):
     from app.scanning.job_manager import scan_job_manager
+    if not _get_owned_scan_job(scan_id):
+        return JSONResponse(status_code=404, content={"error": f"Scan job '{scan_id}' not found"})
     try:
         return scan_job_manager.get_stats(scan_id)
     except FileNotFoundError:

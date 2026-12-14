@@ -76,6 +76,7 @@ async def test_bulk_merge_approval_gate_and_lifecycle():
         patch.object(bulk_merge_orchestrator.audit_store, "record_transaction", side_effect=lambda tx: recorded_txs.append(tx)),
     ):
         test_cluster = {
+            "matchLabel": "confirmed",
             "clusterId": "TEST-HIGH-CONF-001",
             "confidenceScore": 95,
             "suggestedMasterId": "0018W000024fQoGQAU",
@@ -85,7 +86,7 @@ async def test_bulk_merge_approval_gate_and_lifecycle():
             ],
         }
         job = bulk_merge_orchestrator.create_job(
-            org_id="00Dak000018GKPAEA4",
+            org_id="00D000000000001AAA",
             s_object_type="Account",
             clusters=[test_cluster],
             policy_name="STANDARD_ENTERPRISE",
@@ -105,7 +106,7 @@ async def test_bulk_merge_approval_gate_and_lifecycle():
             # Explicit approval starts execution cleanly
             res_app = await client.post(
                 f"/api/bulk-merge/jobs/{job_id}/approve",
-                json={"userConfirmed": True, "approvedBy": "PytestAuditor", "executeImmediately": True},
+                json={"userConfirmed": True, "executeImmediately": True},
                 headers=headers,
             )
             assert res_app.status_code == 200
@@ -177,11 +178,11 @@ async def test_bulk_merge_retry_uncertain_and_failed_audit():
     orch.RETRY_BACKOFF_SECONDS = [0.01, 0.01]
 
     clusters = [
-        {"clusterId": "C-RETRY", "confidenceScore": 95, "suggestedMasterId": "M_RETRY", "records": [{"Id": "M_RETRY", "Name": "A"}, {"Id": "V_RETRY", "Name": "A"}]},
-        {"clusterId": "C-UNC", "confidenceScore": 95, "suggestedMasterId": "M_UNC", "records": [{"Id": "M_UNC", "Name": "B"}, {"Id": "V_UNC", "Name": "B"}]},
-        {"clusterId": "C-FAIL", "confidenceScore": 95, "suggestedMasterId": "M_FAIL", "records": [{"Id": "M_FAIL", "Name": "C"}, {"Id": "V_FAIL", "Name": "C"}]},
+        {"matchLabel": "confirmed", "clusterId": "C-RETRY", "confidenceScore": 95, "suggestedMasterId": "M_RETRY", "records": [{"Id": "M_RETRY", "Name": "A"}, {"Id": "V_RETRY", "Name": "A"}]},
+        {"matchLabel": "confirmed", "clusterId": "C-UNC", "confidenceScore": 95, "suggestedMasterId": "M_UNC", "records": [{"Id": "M_UNC", "Name": "B"}, {"Id": "V_UNC", "Name": "B"}]},
+        {"matchLabel": "confirmed", "clusterId": "C-FAIL", "confidenceScore": 95, "suggestedMasterId": "M_FAIL", "records": [{"Id": "M_FAIL", "Name": "C"}, {"Id": "V_FAIL", "Name": "C"}]},
     ]
-    job = orch.create_job("00Dak000018GKPAEA4", "Account", clusters, "CONSERVATIVE_HIGH_CONFIDENCE")
+    job = orch.create_job("00D000000000001AAA", "Account", clusters, "CONSERVATIVE_HIGH_CONFIDENCE")
     orch.approve_job(job.job_id, user_confirmed=True)
     orch.start_job(job.job_id)
 
@@ -217,9 +218,9 @@ async def test_bulk_merge_sqlite_persistence_and_restart_recovery(tmp_path):
 
         orch1 = BulkMergeOrchestrator(soap_merge_client=DummySoap(), job_store=store1)
         clusters = [
-            {"clusterId": "REC-1", "confidenceScore": 95, "suggestedMasterId": "M1", "records": [{"Id": "M1", "Name": "X"}, {"Id": "V1", "Name": "X"}]},
+            {"matchLabel": "confirmed", "clusterId": "REC-1", "confidenceScore": 95, "suggestedMasterId": "M1", "records": [{"Id": "M1", "Name": "X"}, {"Id": "V1", "Name": "X"}]},
         ]
-        job = orch1.create_job("00Dak000018GKPAEA4", "Account", clusters, "STANDARD_ENTERPRISE")
+        job = orch1.create_job("00D000000000001AAA", "Account", clusters, "STANDARD_ENTERPRISE")
         orch1.approve_job(job.job_id, True)
         # Simulate mid-flight interruption before restart
         job.status = BulkJobStatus.RUNNING
@@ -279,10 +280,10 @@ async def test_bulk_merge_pause_resume_and_cancel():
 
     orch = BulkMergeOrchestrator(soap_merge_client=SlowSoap(), audit_store=TempAudit(), job_store=TempJobStore())
     clusters = [
-        {"clusterId": f"PRC-{k}", "confidenceScore": 95, "suggestedMasterId": f"M{k}", "records": [{"Id": f"M{k}", "Name": "Co"}, {"Id": f"V{k}", "Name": "Co"}]}
+        {"matchLabel": "confirmed", "clusterId": f"PRC-{k}", "confidenceScore": 95, "suggestedMasterId": f"M{k}", "records": [{"Id": f"M{k}", "Name": "Co"}, {"Id": f"V{k}", "Name": "Co"}]}
         for k in range(5)
     ]
-    job = orch.create_job("00Dak000018GKPAEA4", "Account", clusters, "STANDARD_ENTERPRISE")
+    job = orch.create_job("00D000000000001AAA", "Account", clusters, "STANDARD_ENTERPRISE")
     orch.approve_job(job.job_id, user_confirmed=True)
     assert orch.start_job(job.job_id) is True
 
@@ -307,7 +308,7 @@ async def test_bulk_merge_pause_resume_and_cancel():
     assert job.successful_merges == 5
 
     # Test cancel on a newly approved job
-    job2 = orch.create_job("00Dak000018GKPAEA4", "Account", clusters, "STANDARD_ENTERPRISE")
+    job2 = orch.create_job("00D000000000001AAA", "Account", clusters, "STANDARD_ENTERPRISE")
     orch.approve_job(job2.job_id, user_confirmed=True)
     assert orch.cancel_job(job2.job_id) is True
     assert job2.status == BulkJobStatus.CANCELLED
@@ -350,10 +351,10 @@ async def test_bulk_merge_preflight_validation_failures_and_ambiguous_uncertain(
     audit = TempAudit()
     orch = BulkMergeOrchestrator(soap_merge_client=EdgeSoap(), audit_store=audit, job_store=TempJobStore())
     clusters = [
-        {"clusterId": "PRE-FAIL", "confidenceScore": 95, "suggestedMasterId": "M_DEL", "records": [{"Id": "M_DEL", "Name": "Deleted"}, {"Id": "V_DEL", "Name": "Deleted"}]},
-        {"clusterId": "UNC-HALT", "confidenceScore": 95, "suggestedMasterId": "M_AMB", "records": [{"Id": "M_AMB", "Name": "Amb"}, {"Id": "V_AMB", "Name": "Amb"}]},
+        {"matchLabel": "confirmed", "clusterId": "PRE-FAIL", "confidenceScore": 95, "suggestedMasterId": "M_DEL", "records": [{"Id": "M_DEL", "Name": "Deleted"}, {"Id": "V_DEL", "Name": "Deleted"}]},
+        {"matchLabel": "confirmed", "clusterId": "UNC-HALT", "confidenceScore": 95, "suggestedMasterId": "M_AMB", "records": [{"Id": "M_AMB", "Name": "Amb"}, {"Id": "V_AMB", "Name": "Amb"}]},
     ]
-    job = orch.create_job("00Dak000018GKPAEA4", "Account", clusters, "CONSERVATIVE_HIGH_CONFIDENCE")
+    job = orch.create_job("00D000000000001AAA", "Account", clusters, "CONSERVATIVE_HIGH_CONFIDENCE")
     orch.approve_job(job.job_id, True)
     orch.start_job(job.job_id)
 

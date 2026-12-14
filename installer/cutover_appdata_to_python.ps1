@@ -7,9 +7,22 @@ $rollbackDir = Join-Path $targetDir "_java_rollback"
 
 Write-Host ">>> [1/5] Stopping any running backend daemon on 127.0.0.1:8080..." -ForegroundColor Cyan
 try {
-    Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/system/shutdown" -Method Post -TimeoutSec 3 | Out-Null
+    $hdrs = @{}
+    $ksDir = if ($env:DQM_DIR) { $env:DQM_DIR } else { Join-Path $env:USERPROFILE ".salesforce-dqm" }
+    $ksFile = Join-Path $ksDir "pairing-keystore.properties"
+    if (Test-Path -LiteralPath $ksFile) {
+        $match = Select-String -LiteralPath $ksFile -Pattern '^pairedClientSecret=(.+)$' | Select-Object -First 1
+        if ($match) { $hdrs['X-Local-Pairing-Key'] = $match.Matches[0].Groups[1].Value.Trim() }
+    }
+    Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/system/shutdown" -Method Post -Headers $hdrs -TimeoutSec 3 | Out-Null
     Start-Sleep -Seconds 2
-} catch {}
+} catch {
+    $code = 0
+    try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch {}
+    if ($code -eq 401 -or $code -eq 403) {
+        Write-Warning "Graceful shutdown rejected (HTTP $code): missing or mismatched local pairing key at '$ksFile'. Falling back to process termination (legacy JSON snapshot flush skipped)."
+    }
+}
 Get-Process -Name "SalesforceDataQualityManager" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 500
 

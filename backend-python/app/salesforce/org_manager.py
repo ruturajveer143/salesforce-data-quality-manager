@@ -28,9 +28,19 @@ class MultiOrgManager:
         self.token_storage = token_storage or oauth_token_storage
 
     def get_mock_fixtures(self) -> List[Dict]:
-        return MOCK_ORG_FIXTURES
+        """Wave 2 / X-1: fixtures are invisible unless DQM_DEV_MODE=1."""
+        from app.core.config import settings
+
+        return list(MOCK_ORG_FIXTURES) if settings.dev_mode else []
 
     def load_mock_fixtures(self) -> Dict:
+        from app.core.config import settings
+
+        if not settings.dev_mode:
+            raise PermissionError(
+                "DEV_MODE_DISABLED: mock org fixtures require DQM_DEV_MODE=1. "
+                "Fixture orgs are never loaded in a production install."
+            )
         for f in MOCK_ORG_FIXTURES:
             auth = OrgAuthorization(f["orgId"], f["instanceUrl"], f["environment"])
             auth.org_name = f["orgName"]
@@ -42,6 +52,11 @@ class MultiOrgManager:
         # Switch to first fixture
         first_fixture_id = MOCK_ORG_FIXTURES[0]["orgId"]
         self.token_storage.set_active_org_id(first_fixture_id)
+        try:
+            from app.execution.dev_testing import dev_testing_manager
+            dev_testing_manager.reset_for_org_switch()
+        except Exception:
+            pass
 
         active = self.token_storage.get_active_authorization()
         return {
@@ -62,6 +77,11 @@ class MultiOrgManager:
 
         if live_org:
             self.token_storage.set_active_org_id(live_org.org_id)
+        try:
+            from app.execution.dev_testing import dev_testing_manager
+            dev_testing_manager.reset_for_org_switch()
+        except Exception:
+            pass
 
         active = self.token_storage.get_active_authorization()
         return {
@@ -78,7 +98,9 @@ class MultiOrgManager:
         detected_org_id: Optional[str] = None
     ) -> Dict:
         target_host = hostname or (origin.replace("https://", "").replace("http://", "") if origin else "")
-        matched = self.token_storage.find_matching_org(target_host, detected_org_id)
+        # Require a verified Salesforce hostname; never auto-switch orgs based solely on untrusted DOM org IDs
+        verified_host = SalesforceDomainUtil._extract_verified_host(target_host)
+        matched = self.token_storage.find_matching_org(verified_host, detected_org_id) if verified_host else None
 
         if matched:
             prev_org_id = self.token_storage.active_org_id
@@ -87,6 +109,11 @@ class MultiOrgManager:
                 from app.salesforce.record_service import salesforce_record_service
                 salesforce_record_service.global_describe_cache.pop(matched.org_id, None)
                 salesforce_record_service.global_describe_timestamp.pop(matched.org_id, None)
+                try:
+                    from app.execution.dev_testing import dev_testing_manager
+                    dev_testing_manager.reset_for_org_switch()
+                except Exception:
+                    pass
             if not matched.is_mock:
                 from app.salesforce.oauth import salesforce_oauth_service
                 token = await salesforce_oauth_service.ensure_valid_access_token(matched.org_id)
@@ -95,7 +122,7 @@ class MultiOrgManager:
                         "status": "CONNECTION_EXPIRED",
                         "authorized": False,
                         "orgId": matched.org_id,
-                        "orgName": matched.org_name or ("Developer Edition OrgA" if matched.environment == "DEVELOPER" else "Salesforce Org"),
+                        "orgName": matched.org_name or "Salesforce Org",
                         "environment": matched.environment,
                         "instanceUrl": matched.instance_url,
                         "isMock": False,
@@ -108,7 +135,7 @@ class MultiOrgManager:
                 "status": "CONNECTED",
                 "authorized": True,
                 "orgId": matched.org_id,
-                "orgName": matched.org_name or ("Developer Edition OrgA" if matched.environment == "DEVELOPER" else "Salesforce Org"),
+                "orgName": matched.org_name or "Salesforce Org",
                 "environment": matched.environment,
                 "instanceUrl": matched.instance_url,
                 "isMock": matched.is_mock,
@@ -120,8 +147,8 @@ class MultiOrgManager:
             "status": "AUTHORIZATION_REQUIRED",
             "authorized": False,
             "hostname": target_host,
-            "orgId": detected_org_id,
-            "environment": environment or SalesforceDomainUtil.classify_environment(target_host),
+            "orgId": None,
+            "environment": SalesforceDomainUtil.classify_environment(target_host),
             "message": "Salesforce org detected, but OAuth authorization is required in DQM. Please click Connect Org.",
         }
 

@@ -6,6 +6,11 @@ from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 import jellyfish
 from app.matching.field_eligibility import extract_business_fields, extract_business_fields_detailed
 from app.matching.normalizers import FREE_EMAIL_DOMAINS, NameStemmer, PhoneNormalizer
+from app.matching.placeholders import (
+    is_generic_website,
+    is_placeholder_email,
+    is_placeholder_phone,
+)
 
 
 @lru_cache(maxsize=16384)
@@ -90,6 +95,10 @@ class CandidateBlockingEngine:
     @staticmethod
     def _extract_domain(record: Dict[str, Any], email: str) -> str:
         website = str(record.get("Website") or "").strip().lower()
+        if is_generic_website(website):
+            website = ""
+        if email and is_placeholder_email(email):
+            email = ""
         if website:
             w = website.replace("https://", "").replace("http://", "").replace("www.", "")
             dom = w.split("/")[0].split(":")[0].strip()
@@ -123,6 +132,15 @@ class CandidateBlockingEngine:
         b_email, _ = detailed["email"]
         b_website, _ = detailed["website"]
         b_texts = detailed["secondary_texts"]
+
+        # Finding D-1: placeholder/junk values must never generate a blocking key. Otherwise every
+        # record with "0000000000" or "noreply@acme.com" lands in one block and gets scored together.
+        if b_phone and is_placeholder_phone(b_phone):
+            b_phone = ""
+        if b_email and is_placeholder_email(b_email):
+            b_email = ""
+        if b_website and is_generic_website(b_website):
+            b_website = ""
 
         email = b_email if ("EMAIL" in strats or "DOMAIN" in strats or "COMPOSITE" in strats) else ""
         phone = b_phone if ("PHONE" in strats or "COMPOSITE" in strats) else ""

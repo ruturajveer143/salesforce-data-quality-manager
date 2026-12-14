@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import winreg
 import zipfile
@@ -56,16 +57,50 @@ def _parse_flags(argv: list[str]) -> tuple[bool, bool, bool, str | None]:
     return is_silent, no_startup, no_run, custom_dir
 
 
+def _read_local_control_key() -> str:
+    candidates: list[Path] = []
+    if os.environ.get("DQM_DIR"):
+        candidates.append(Path(os.environ["DQM_DIR"]))
+    candidates.append(Path.home() / ".salesforce-dqm")
+    user_prof = os.environ.get("USERPROFILE")
+    if user_prof:
+        candidates.append(Path(user_prof) / ".salesforce-dqm")
+    for dqm_dir in candidates:
+        try:
+            ks = dqm_dir / "pairing-keystore.properties"
+            if ks.is_file():
+                for line in ks.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if line.startswith("pairedClientSecret="):
+                        val = line.split("=", 1)[1].strip()
+                        if val:
+                            return val
+        except Exception:
+            continue
+    return ""
+
+
 def _stop_running_backend() -> None:
     try:
+        headers: dict[str, str] = {}
+        local_key = _read_local_control_key()
+        if local_key:
+            headers["X-Local-Pairing-Key"] = local_key
         req = urllib.request.Request(
             "http://127.0.0.1:8080/api/system/shutdown",
             method="POST",
             data=b"",
+            headers=headers,
         )
         with urllib.request.urlopen(req, timeout=1.5):
             pass
         time.sleep(0.6)
+    except urllib.error.HTTPError as http_err:
+        if http_err.code in (401, 403):
+            sys.stderr.write(
+                f"[WARN] Graceful shutdown rejected (HTTP {http_err.code}): missing or mismatched "
+                "local pairing key (e.g. elevated user profile mismatch). Falling back to taskkill.\n"
+            )
     except Exception:
         pass
 

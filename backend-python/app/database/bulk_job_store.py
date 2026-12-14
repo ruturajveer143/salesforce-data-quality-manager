@@ -4,6 +4,14 @@ from app.database.connection import SessionLocal, init_db
 from app.database.models import BulkMergeItemModel, BulkMergeJobModel
 
 
+def _json_list(raw: Optional[str]) -> List[Any]:
+    try:
+        value = json.loads(raw or "[]")
+        return value if isinstance(value, list) else []
+    except Exception:
+        return []
+
+
 class PersistentBulkJobStore:
     """
     SQLite-backed relational store for Bulk Merge Orchestrator jobs and cluster items.
@@ -51,6 +59,8 @@ class PersistentBulkJobStore:
                     victim_record_ids_json=json.dumps(item.victim_record_ids),
                     merged_victim_ids_json=json.dumps(item.merged_victim_ids),
                     confidence_score=item.confidence_score,
+                    match_label=getattr(item, "match_label", "review_required"),
+                    hard_conflicts_json=json.dumps(getattr(item, "hard_conflicts", []) or []),
                     surviving_fields_json=json.dumps(item.surviving_fields or {}),
                     field_changes_json=json.dumps(item.field_changes or []),
                     status=item.status,
@@ -116,6 +126,8 @@ class PersistentBulkJobStore:
                         "victimRecordIds": victims,
                         "mergedVictimIds": merged_v,
                         "confidenceScore": im.confidence_score,
+                        "matchLabel": getattr(im, "match_label", None) or "review_required",
+                        "hardConflicts": _json_list(getattr(im, "hard_conflicts_json", None)),
                         "survivingFields": surv_fields,
                         "fieldChanges": field_changes,
                         "status": im.status,

@@ -1,11 +1,20 @@
 import hashlib
 import hmac
+import os
 import secrets
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 from app.core.config import settings
+
+
+def _restrict_keystore_file(path: Path) -> None:
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
 
 
 def generate_256bit_token() -> str:
@@ -95,6 +104,7 @@ class NativeBootstrapAuthManager:
                 f"bootstrapSecret={self.bootstrap_secret}",
             ]
             self.bootstrap_keystore_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            _restrict_keystore_file(self.bootstrap_keystore_path)
         except Exception:
             pass
 
@@ -126,6 +136,7 @@ class NativeBootstrapAuthManager:
                 f"pairedClientSecret={self.paired_client_secret}",
             ]
             self.keystore_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            _restrict_keystore_file(self.keystore_path)
         except Exception:
             pass
 

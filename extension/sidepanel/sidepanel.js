@@ -5,6 +5,12 @@
  */
 
 document.addEventListener('DOMContentLoaded', () => {
+  // Wave 1 (Q-2): authoritative connected-org identity/environment for every LIVE action label.
+  // Declared first so it is never in the temporal dead zone when early renderers run.
+  let activeOrgEnvironment = '';        // 'PRODUCTION' | 'SANDBOX' | 'DEVELOPER' | ''
+  let activeOrgId = '';
+  let activeOrgName = '';
+
   // UI Elements
   const objectSelect = document.getElementById('objectSelect');
   const regionSelect = document.getElementById('regionSelect');
@@ -480,7 +486,7 @@ document.addEventListener('DOMContentLoaded', () => {
     mergeModal.classList.add('hidden');
     executeMergeBtn.classList.remove('hidden');
     executeMergeBtn.disabled = true;
-    executeMergeBtn.textContent = 'Execute Merge (In-Memory)';
+    executeMergeBtn.textContent = 'Execute Merge';
     dismissModalBtn.textContent = 'Cancel';
   };
   closeModalBtn.addEventListener('click', hideModal);
@@ -739,7 +745,9 @@ document.addEventListener('DOMContentLoaded', () => {
       // 5. Fetch real backend Dashboard Stats & Quality Intelligence
       let dashStats = null;
       try {
-        dashStats = await sendApiRequest('/api/dashboard/stats');
+        // Pass the active object so the backend reports the latest completed full scan for THIS
+        // sObjectType instead of defaulting to a hardcoded Account sample.
+        dashStats = await sendApiRequest(`/api/dashboard/stats?sObjectType=${encodeURIComponent(sObj)}`);
       } catch (_) {}
 
       let totalRecords = 0;
@@ -845,8 +853,19 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       // Update Top Summary KPI Cards
+      // Finding F-3: a bounded sample must be labelled as such, never presented as full totals.
+      const isSample = Boolean(dashStats && dashStats.isSample);
+      const sampleLimit = (dashStats && dashStats.sampleLimit) || 200;
       if (dashTotalRecords) dashTotalRecords.textContent = totalRecords;
-      if (dashTotalRecordsSub) dashTotalRecordsSub.textContent = `${sObj} Scanned Dataset`;
+      if (dashTotalRecordsSub) {
+        dashTotalRecordsSub.textContent = isSample
+          ? (dashStats.sampleBadge || `Sample (Oldest ${sampleLimit} Records)`)
+          : `${sObj} Scanned Dataset`;
+        dashTotalRecordsSub.classList.toggle('sample-data-badge', isSample);
+        dashTotalRecordsSub.title = isSample
+          ? `Showing a bounded ${sampleLimit}-record sample. Run a full scan for complete totals.`
+          : (dashStats && dashStats.scanId ? `Full scan ${dashStats.scanId}` : 'Full scan totals');
+      }
 
       if (dashDuplicateRecords) dashDuplicateRecords.textContent = totalDupRecords;
       if (dashDuplicateRecordsSub) dashDuplicateRecordsSub.textContent = `${cachedClusters.length} Cluster${cachedClusters.length === 1 ? '' : 's'} Identified`;
@@ -875,12 +894,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
       // Update Salesforce Sync Pill
       if (dashSyncPill && syncStatus) {
+        const syncedNum = syncStatus.syncedToSalesforce ?? syncStatus.syncedCount ?? 0;
+        const pendingNum = syncStatus.pendingSync ?? syncStatus.pendingCount ?? 0;
         if (syncStatus.salesforceConnected) {
           dashSyncPill.className = 'dash-sync-pill';
-          dashSyncPill.textContent = `Org Connected (${syncStatus.syncedCount || 0} Synced)`;
+          dashSyncPill.textContent = `Org Connected (${syncedNum} Synced)`;
         } else {
           dashSyncPill.className = 'dash-sync-pill warning';
-          dashSyncPill.textContent = `Org Disconnected (${syncStatus.pendingCount || 0} Pending)`;
+          dashSyncPill.textContent = `Org Disconnected (${pendingNum} Pending)`;
         }
       }
 
@@ -1093,12 +1114,13 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // Recent merge transactions
-    if (txData && Array.isArray(txData.transactions)) {
-      txData.transactions.slice(0, 3).forEach(tx => {
+    const recentTxs = Array.isArray(txData) ? txData : (txData && Array.isArray(txData.transactions) ? txData.transactions : []);
+    if (recentTxs.length > 0) {
+      recentTxs.slice(0, 3).forEach(tx => {
         let badgeClass = 'badge-info';
         if (tx.status === 'SUCCESS') badgeClass = 'badge-success';
         else if (tx.status === 'FAILED') badgeClass = 'badge-danger';
-        else if (tx.status === 'PARTIAL') badgeClass = 'badge-warning';
+        else if (tx.status === 'PARTIAL' || tx.status === 'PARTIALLY_COMPLETED') badgeClass = 'badge-warning';
 
         activities.push({
           badge: tx.status || 'MERGE',
@@ -1112,13 +1134,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Salesforce Audit Sync Activity
     if (syncStatus) {
+      const syncedNum = syncStatus.syncedToSalesforce ?? syncStatus.syncedCount ?? 0;
+      const pendingNum = syncStatus.pendingSync ?? syncStatus.pendingCount ?? 0;
       activities.push({
         badge: syncStatus.salesforceConnected ? 'SYNCED' : 'PENDING',
         badgeClass: syncStatus.salesforceConnected ? 'badge-success' : 'badge-warning',
         title: 'Salesforce Audit Sync',
         detail: syncStatus.salesforceConnected
-          ? `${syncStatus.syncedCount || 0} transactions synchronized with active org`
-          : `${syncStatus.pendingCount || 0} transactions queued locally (Org disconnected)`,
+          ? `${syncedNum} transactions synchronized with active org`
+          : `${pendingNum} transactions queued locally (Org disconnected)`,
         time: 'Sync state'
       });
     }
@@ -1171,7 +1195,8 @@ document.addEventListener('DOMContentLoaded', () => {
           const envUpper = (ctx.environment || 'DEVELOPER').toUpperCase();
           oauthEnvVal.textContent = isMock ? `${envUpper} [MOCK FIXTURE]` : (envUpper === 'DEVELOPER' ? 'Developer Edition Org' : (envUpper === 'SANDBOX' ? 'Sandbox / Test' : 'Production / Enterprise'));
         }
-        if (ctx.instanceUrl) activeSalesforceInstanceUrl = ctx.instanceUrl;
+          if (ctx.instanceUrl) activeSalesforceInstanceUrl = ctx.instanceUrl;
+        setActiveOrgContext(ctx.environment, ctx.orgId, ctx.orgName);
         if (oauthOrgIdVal) oauthOrgIdVal.textContent = ctx.orgId || '-';
         if (oauthInstanceVal) oauthInstanceVal.textContent = ctx.instanceUrl || '-';
         if (oauthApiVerVal) oauthApiVerVal.textContent = isMock ? 'Simulated REST v60.0' : 'REST v60.0';
@@ -1242,6 +1267,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const org = snapshot.orgContext || {};
     const obj = snapshot.objectContext || {};
     if (org.instanceUrl) activeSalesforceInstanceUrl = org.instanceUrl;
+    if (org.environment || org.orgId) setActiveOrgContext(org.environment, org.orgId, org.orgName);
 
     const backendUp = backend.status === 'CONNECTED';
     const backendErr = backend.status === 'ERROR';
@@ -1461,6 +1487,7 @@ document.addEventListener('DOMContentLoaded', () => {
           envLabel = 'Sandbox / Test';
         }
         oauthEnvVal.textContent = envLabel;
+        setActiveOrgContext(status.environment, status.orgId, status.orgName);
         oauthOrgIdVal.textContent = status.orgId || '-';
         if (status.instanceUrl) activeSalesforceInstanceUrl = status.instanceUrl;
         oauthInstanceVal.textContent = status.instanceUrl || '-';
@@ -1701,7 +1728,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const orgs = Array.isArray(res) ? res : (res.orgs || []);
-        const activeOrgId = res.activeOrgId || (orgs.find(o => o.isActive)?.orgId);
+        const activeOrgId = res.activeOrgId || (orgs.find(o => o.isCurrent || o.isActive)?.orgId);
         const hasMockOrgs = orgs.some(o => o.isMock || o.isFixture);
 
         if (multiOrgModeBadge) {
@@ -4782,16 +4809,26 @@ document.addEventListener('DOMContentLoaded', () => {
       lastExecutedResult = null;
       wizardFieldFilter = 'all';
 
+      if (!clusterId || !String(clusterId).trim()) {
+        throw new Error('Explicit duplicate cluster selection is required before opening the Merge Safety Wizard.');
+      }
+
       const isLive = currentMode === 'LIVE';
       const sourceParam = isLive ? '&source=LIVE' : '';
-      const proposal = await sendApiRequest(`/api/resolution/merge-proposal?sObjectType=${encodeURIComponent(sObjectType)}&masterRecordId=${encodeURIComponent(masterRecordId)}&clusterId=${encodeURIComponent(clusterId || '')}${sourceParam}`, {
+      const scanIdParam = (typeof activeScanJobId === 'string' && activeScanJobId) ? `&scanId=${encodeURIComponent(activeScanJobId)}` : '';
+      const proposalPayload = {
+        sObjectType,
+        clusterId: String(clusterId).trim(),
+        masterRecordId,
+        userOverrides,
+        source: isLive ? 'LIVE' : 'MOCK'
+      };
+      if (typeof activeScanJobId === 'string' && activeScanJobId) {
+        proposalPayload.scanId = activeScanJobId;
+      }
+      const proposal = await sendApiRequest(`/api/resolution/merge-proposal?sObjectType=${encodeURIComponent(sObjectType)}&masterRecordId=${encodeURIComponent(masterRecordId || '')}&clusterId=${encodeURIComponent(String(clusterId).trim())}${scanIdParam}${sourceParam}`, {
         method: 'POST',
-        body: Object.keys(userOverrides).length > 0 ? JSON.stringify({
-          sObjectType,
-          masterRecordId,
-          userOverrides,
-          source: isLive ? 'LIVE' : 'MOCK'
-        }) : undefined
+        body: JSON.stringify(proposalPayload)
       });
 
       activeMergeProposal = proposal;
@@ -4865,9 +4902,7 @@ document.addEventListener('DOMContentLoaded', () => {
         executeMergeBtn.classList.remove('hidden');
         executeMergeBtn.disabled = true;
         const isLive = (activeMergeProposal && (activeMergeProposal.source === 'SALESFORCE_LIVE' || activeMergeProposal.source === 'LIVE')) || currentMode === 'LIVE';
-        executeMergeBtn.textContent = (isLive && isDevTestingMode)
-          ? 'Confirm & Execute Live Merge'
-          : (isLive ? 'Confirm & Merge in Salesforce' : 'Confirm & Merge (Sandbox)');
+        executeMergeBtn.textContent = mergeExecuteButtonLabel(isLive);
       }
       if (dismissModalBtn) dismissModalBtn.textContent = 'Cancel';
       renderStep5ConfirmMerge();
@@ -5509,16 +5544,39 @@ document.addEventListener('DOMContentLoaded', () => {
           </label>
         </div>
 
+        ${isLive ? `
+        <div style="margin-top:10px; padding:8px 10px; border-radius:6px; font-size:11px; background:${isProductionEnvironment() ? '#fef2f2' : '#eff6ff'}; border:1px solid ${isProductionEnvironment() ? '#fecaca' : '#bfdbfe'}; color:${isProductionEnvironment() ? '#991b1b' : '#1e3a8a'};">
+          <strong>Connected org:</strong> ${escapeHtml(activeOrgName || '(unnamed)')}
+          &middot; <strong>Org ID:</strong> <code>${escapeHtml(activeOrgId || 'unknown')}</code>
+          &middot; <strong>Environment:</strong> <strong>${escapeHtml(orgEnvironmentLabel())}</strong>
+        </div>
+        ${isProductionEnvironment() ? `
+        <div style="margin-top:8px;">
+          <label for="mergeProductionConfirmInput" style="font-size:11px; font-weight:600; color:#991b1b;">
+            PRODUCTION ORG: type CONFIRM to enable the live merge
+          </label>
+          <input type="text" id="mergeProductionConfirmInput" autocomplete="off" placeholder="CONFIRM"
+                 style="width:100%; margin-top:4px; padding:6px 8px; border:1px solid #fca5a5; border-radius:4px;">
+        </div>` : ''}` : ''}
+
         <div id="mergeErrorBanner" class="pairing-feedback error hidden" style="margin-top:10px;"></div>
       </div>
     `;
 
     const confirmCheck = modalBody.querySelector('#confirmMergeCheckbox');
+    const prodConfirmInput = modalBody.querySelector('#mergeProductionConfirmInput');
+    const syncMergeExecuteState = () => {
+      if (!executeMergeBtn) return;
+      const typedOk = !prodConfirmInput || prodConfirmInput.value.trim() === 'CONFIRM';
+      executeMergeBtn.disabled = !(confirmCheck && confirmCheck.checked) || !typedOk;
+    };
     if (confirmCheck) {
-      confirmCheck.addEventListener('change', (e) => {
-        if (executeMergeBtn) executeMergeBtn.disabled = !e.target.checked;
-      });
+      confirmCheck.addEventListener('change', syncMergeExecuteState);
     }
+    if (prodConfirmInput) {
+      prodConfirmInput.addEventListener('input', syncMergeExecuteState);
+    }
+    syncMergeExecuteState();
   }
 
   // --- Post-Merge Receipt ---
@@ -5533,6 +5591,8 @@ document.addEventListener('DOMContentLoaded', () => {
         <h4>Duplicate Merge Completed</h4>
         <p><strong>Status:</strong> <span class="tag tag-secure">${escapeHtml(res.status || 'SUCCESS')}</span></p>
         <p><strong>Object:</strong> ${escapeHtml(objLabel)}</p>
+        ${isLive ? `<p><strong>Org:</strong> ${escapeHtml(activeOrgName || '(unnamed)')} <code>${escapeHtml(res.orgId || activeOrgId || '')}</code> &middot; <strong>Environment:</strong> ${escapeHtml(res.orgEnvironment || orgEnvironmentLabel())}</p>` : ''}
+        ${res.preMergeSnapshotId ? `<p><strong>Pre-merge snapshot:</strong> <code>${escapeHtml(res.preMergeSnapshotId)}</code></p>` : ''}
         <p><strong>Kept Record:</strong> ${renderViewInSalesforceLink(res.masterRecordId, 'View Kept Record in Salesforce')} ${showAdv ? `<code>${escapeHtml(res.masterRecordId)}</code>` : ''}</p>
         <p><strong>Fields Updated:</strong> ${res.consolidatedFieldsCount || 0}${(res.consolidatedFields && res.consolidatedFields.length > 0) ? ` (${res.consolidatedFields.join(', ')})` : ''}</p>
         <p><strong>Related Records Preserved:</strong> ${res.childRecordsReparentedCount || 0}</p>
@@ -5584,16 +5644,25 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
           nextStepBtn.disabled = true;
           nextStepBtn.textContent = 'Loading Field Comparison...';
-          const updatedProposal = await sendApiRequest(`/api/resolution/merge-proposal?sObjectType=${encodeURIComponent(sObjectType)}&masterRecordId=${encodeURIComponent(selectedMasterId)}&clusterId=${encodeURIComponent(activeMergeProposal.clusterId || '')}${sourceParam}`, {
+          const step2ClusterId = (activeMergeProposal && activeMergeProposal.clusterId) ? String(activeMergeProposal.clusterId).trim() : '';
+          if (!step2ClusterId) {
+            throw new Error('Missing clusterId on active merge proposal. Please re-select the duplicate cluster.');
+          }
+          const step2Payload = {
+            sObjectType,
+            clusterId: step2ClusterId,
+            masterRecordId: selectedMasterId,
+            secondaryRecordIds: selectedSecondaryIds,
+            survivorshipRules,
+            userOverrides,
+            source: isLive ? 'LIVE' : 'MOCK'
+          };
+          if (typeof activeScanJobId === 'string' && activeScanJobId) {
+            step2Payload.scanId = activeScanJobId;
+          }
+          const updatedProposal = await sendApiRequest(`/api/resolution/merge-proposal?sObjectType=${encodeURIComponent(sObjectType)}&masterRecordId=${encodeURIComponent(selectedMasterId)}&clusterId=${encodeURIComponent(step2ClusterId)}${sourceParam}`, {
             method: 'POST',
-            body: JSON.stringify({
-              sObjectType,
-              masterRecordId: selectedMasterId,
-              secondaryRecordIds: selectedSecondaryIds,
-              survivorshipRules,
-              userOverrides,
-              source: isLive ? 'LIVE' : 'MOCK'
-            })
+            body: JSON.stringify(step2Payload)
           });
           const preservedRecords = activeMergeProposal.records || [];
           activeMergeProposal = updatedProposal;
@@ -5610,16 +5679,25 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
           nextStepBtn.disabled = true;
           nextStepBtn.textContent = 'Checking Related Records...';
-          const updatedProposal = await sendApiRequest(`/api/resolution/merge-proposal?sObjectType=${encodeURIComponent(sObjectType)}&masterRecordId=${encodeURIComponent(selectedMasterId)}&clusterId=${encodeURIComponent(activeMergeProposal.clusterId || '')}${sourceParam}`, {
+          const step3ClusterId = (activeMergeProposal && activeMergeProposal.clusterId) ? String(activeMergeProposal.clusterId).trim() : '';
+          if (!step3ClusterId) {
+            throw new Error('Missing clusterId on active merge proposal. Please re-select the duplicate cluster.');
+          }
+          const step3Payload = {
+            sObjectType,
+            clusterId: step3ClusterId,
+            masterRecordId: selectedMasterId,
+            secondaryRecordIds: selectedSecondaryIds,
+            survivorshipRules,
+            userOverrides,
+            source: isLive ? 'LIVE' : 'MOCK'
+          };
+          if (typeof activeScanJobId === 'string' && activeScanJobId) {
+            step3Payload.scanId = activeScanJobId;
+          }
+          const updatedProposal = await sendApiRequest(`/api/resolution/merge-proposal?sObjectType=${encodeURIComponent(sObjectType)}&masterRecordId=${encodeURIComponent(selectedMasterId)}&clusterId=${encodeURIComponent(step3ClusterId)}${sourceParam}`, {
             method: 'POST',
-            body: JSON.stringify({
-              sObjectType,
-              masterRecordId: selectedMasterId,
-              secondaryRecordIds: selectedSecondaryIds,
-              survivorshipRules,
-              userOverrides,
-              source: isLive ? 'LIVE' : 'MOCK'
-            })
+            body: JSON.stringify(step3Payload)
           });
           const preservedRecords = activeMergeProposal.records || [];
           activeMergeProposal = updatedProposal;
@@ -5640,7 +5718,9 @@ document.addEventListener('DOMContentLoaded', () => {
             method: 'POST',
             body: JSON.stringify({
               sObjectType,
+              proposalId: activeMergeProposal.proposalId || activeMergeProposal.transactionId,
               transactionId: activeMergeProposal.transactionId,
+              clusterId: activeMergeProposal.clusterId,
               masterRecordId: selectedMasterId,
               secondaryRecordIds: selectedSecondaryIds,
               expectedOriginalValues: expectedOriginalValues
@@ -5683,11 +5763,43 @@ document.addEventListener('DOMContentLoaded', () => {
             method: 'POST',
             body: JSON.stringify({
               approvedBy: 'CurrentExtensionUser',
-              approvalNotes: 'Approved via Guided Merge Stage 5 Confirmation'
+              approvalNotes: 'Approved via Guided Merge Stage 5 Confirmation',
+              userNotes: 'Approved via Guided Merge Stage 5 Confirmation'
             })
           });
         } catch (apprErr) {
-          console.warn('[Approval Gate] Formal proposal approval notice:', apprErr);
+          const msg = 'Merge Approval Failed: ' + (apprErr && apprErr.message ? apprErr.message : String(apprErr));
+          if (errorBanner) {
+            errorBanner.textContent = msg;
+            errorBanner.classList.remove('hidden');
+          } else {
+            alert(msg);
+          }
+          executeMergeBtn.disabled = false;
+          executeMergeBtn.textContent = isLive ? 'Confirm & Merge in Salesforce' : 'Confirm & Merge';
+          return;
+        }
+      }
+
+      // Q-2: Production live merges require the operator to type CONFIRM.
+      let typedProductionConfirmation = null;
+      if (isLive && isProductionEnvironment()) {
+        const typedInput = modalBody.querySelector('#mergeProductionConfirmInput');
+        const typedValue = typedInput ? typedInput.value.trim() : '';
+        if (typedValue !== 'CONFIRM') {
+          const accepted = await productionConfirmationModal({
+            title: 'Confirm PRODUCTION Merge',
+            message: `About to merge ${selectedSecondaryIds.length} duplicate record(s) into ${selectedMasterId} in PRODUCTION.`,
+            confirmLabel: 'Execute Live Merge',
+            requiresTypedConfirmation: true,
+          });
+          if (!accepted || accepted !== 'CONFIRM') {
+            executeMergeBtn.disabled = false;
+            return;
+          }
+          typedProductionConfirmation = 'CONFIRM';
+        } else {
+          typedProductionConfirmation = typedValue;
         }
       }
 
@@ -5700,11 +5812,15 @@ document.addEventListener('DOMContentLoaded', () => {
             transactionId: activeMergeProposal.transactionId || propId,
             sObjectType: sObjectType,
             clusterId: activeMergeProposal.clusterId,
+            scanId: activeMergeProposal.scanId || (typeof activeScanJobId === 'string' && activeScanJobId ? activeScanJobId : undefined),
             masterRecordId: selectedMasterId,
             secondaryRecordIds: selectedSecondaryIds,
             survivorshipRules: survivorshipRules,
             userOverrides: userOverrides,
             expectedOriginalValues: expectedOriginalValues,
+            previewValues: activeMergeProposal.previewValues || null,
+            records: activeMergeProposal.records || null,
+            confirmProduction: typedProductionConfirmation,
             userConfirmed: true,
             source: isLive ? 'LIVE' : 'MOCK'
           })
@@ -5727,16 +5843,32 @@ document.addEventListener('DOMContentLoaded', () => {
         if (typeof loadProposalsSummary === 'function') loadProposalsSummary();
 
       } catch (err) {
+        // Background errors carry the backend JSON payload when present (status/code/partial info).
+        const detail = (err && (err.payload || err.data)) || null;
+        let msg = 'Merge Failed: ' + err.message;
+        if (detail && detail.status === 'PARTIAL') {
+          msg = `PARTIAL MERGE: ${(detail.mergedRecordIds || []).length} record(s) were already merged; `
+              + `${(detail.remainingRecordIds || []).length} remain`
+              + `${detail.roundsCompleted ? ` (${detail.roundsCompleted} round(s) committed)` : ''}. `
+              + `Transaction ${detail.transactionId || ''}. `
+              + `Unmerged: ${(detail.remainingRecordIds || []).join(', ') || 'none'}. `
+              + (detail.error || '');
+        } else if (detail && detail.code === 'STALE_RECORD') {
+          msg = 'STALE RECORD: ' + (detail.error || 'Records changed since the scan. Re-scan and re-approve.')
+              + ` Stale record(s): ${(detail.staleRecordIds || []).join(', ') || 'n/a'}.`;
+        } else if (detail && detail.code === 'CASCADE_DELETE_BLOCKED') {
+          const impacts = (detail.childImpacts || [])
+            .map(c => `${c.childSObjectType} (${c.impactedCount})`).join(', ');
+          msg = `MERGE BLOCKED: deleting the duplicates would cascade-delete related records: ${impacts || 'unknown'}.`;
+        }
         if (errorBanner) {
-          errorBanner.textContent = 'Merge Failed: ' + err.message;
+          errorBanner.textContent = msg;
           errorBanner.classList.remove('hidden');
         } else {
-          alert('Merge Failed: ' + err.message);
+          alert(msg);
         }
         executeMergeBtn.disabled = false;
-        executeMergeBtn.textContent = (isLive && isDevTestingMode)
-          ? 'Confirm & Execute Live Merge'
-          : (isLive ? 'Confirm & Merge in Salesforce' : 'Confirm & Merge (Sandbox)');
+        executeMergeBtn.textContent = mergeExecuteButtonLabel(isLive);
       }
     });
   }
@@ -5839,7 +5971,7 @@ document.addEventListener('DOMContentLoaded', () => {
           <title>${escapeHtml(dateStr)}: ${count} transactions</title>
           <rect x="${x}" y="${y}" width="${barWidth}" height="${barHeight}" rx="2" fill="#0284c7" opacity="0.85" />
           <text x="${x + barWidth / 2}" y="${Math.max(8, y - 2)}" text-anchor="middle" font-size="8" fill="#475569" font-weight="bold">${count}</text>
-          <text x="${x + barWidth / 2}" y="${chartHeight + 11}" text-anchor="middle" font-size="7" fill="#94a3b8">${shortDate}</text>
+          <text x="${x + barWidth / 2}" y="${chartHeight + 11}" text-anchor="middle" font-size="7" fill="#94a3b8">${escapeHtml(shortDate)}</text>
         </g>
       `;
     }).join('');
@@ -5927,13 +6059,13 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       const data = await sendApiRequest(query);
-      if (data && data.summary) {
+      if (data && !Array.isArray(data) && data.summary) {
         updateDashboardKPIsAndAnalytics(data.summary);
       }
 
-      const txs = (data && data.transactions) ? data.transactions : [];
-      totalAuditPages = data.totalPages || 1;
-      totalAuditCount = data.totalElements || data.totalCount || 0;
+      const txs = Array.isArray(data) ? data : ((data && Array.isArray(data.transactions)) ? data.transactions : []);
+      totalAuditPages = (data && !Array.isArray(data) && data.totalPages) ? data.totalPages : 1;
+      totalAuditCount = Array.isArray(data) ? data.length : (data ? (data.totalElements ?? data.totalCount ?? txs.length) : 0);
 
       // Update Pagination Bar
       if (txPaginationBar) {
@@ -6344,8 +6476,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // 4. Load Quality Issues & Before/After Diffs
   async function loadQualityPreviews(sObjectType, defaultRegion, enforceExplicit) {
-    currentPreviews = await sendApiRequest(`/api/quality-issues/${sObjectType}/previews?defaultRegion=${defaultRegion}&enforceExplicitCountryCode=${enforceExplicit}`);
+    const previews = await sendApiRequest(`/api/quality-issues/${sObjectType}/previews?defaultRegion=${defaultRegion}&enforceExplicitCountryCode=${enforceExplicit}`);
     diffTableContainer.innerHTML = '';
+
+    // Q-1/Q-2: advisory findings (ambiguous region, extension, multi-number, invalid email, missing
+    // mandatory field) carry reviewOnly / cleanupEligible=false and a null proposal. They are shown
+    // for information but can NEVER be selected, approved or written to Salesforce.
+    const isCleanupEligible = (p) => !!p && p.cleanupEligible !== false && !p.reviewOnly
+      && p.proposedValue !== null && p.proposedValue !== undefined && String(p.proposedValue) !== '';
+    currentPreviews = (Array.isArray(previews) ? previews : [])
+      .filter(isCleanupEligible)
+      .map(p => ({ ...p, approved: false }));
 
     if (!currentPreviews || currentPreviews.length === 0) {
       diffTableContainer.innerHTML = '<div class="empty-state">No quality cleanups proposed.</div>';
@@ -6409,10 +6550,130 @@ document.addEventListener('DOMContentLoaded', () => {
     updateApplyButtonState();
   });
 
+  // ---------------------------------------------------------------------
+  // Wave 1 (Q-2): LIVE action environment labelling + Production confirmation
+  // ---------------------------------------------------------------------
+  function setActiveOrgContext(environment, orgId, orgName) {
+    if (environment) activeOrgEnvironment = String(environment).toUpperCase();
+    if (orgId) activeOrgId = String(orgId);
+    if (orgName) activeOrgName = String(orgName);
+  }
+
+  function isProductionEnvironment() {
+    const env = String(activeOrgEnvironment || '').toUpperCase();
+    if (env === 'SANDBOX' || env === 'DEVELOPER') return false;
+    // Fail closed: unknown environment is treated as Production.
+    return true;
+  }
+
+  function orgEnvironmentLabel() {
+    const env = String(activeOrgEnvironment || '').toUpperCase();
+    if (env === 'SANDBOX') return 'Sandbox';
+    if (env === 'DEVELOPER') return 'Developer Edition';
+    return 'Production';
+  }
+
+  function liveOrgBadgeText() {
+    const id = activeOrgId ? ` ${String(activeOrgId).slice(0, 15)}` : '';
+    return `${orgEnvironmentLabel()}${id}`;
+  }
+
+  function mergeExecuteButtonLabel(isLive) {
+    if (!isLive) return 'Confirm & Merge (Local Test Data)';
+    const action = isDevTestingMode ? 'Confirm & Execute Live Merge' : 'Execute Live Merge';
+    return `${action} [${liveOrgBadgeText()}]`;
+  }
+
+  function applyCleanupButtonLabel(approvedCount) {
+    if (!isSalesforceConnected) {
+      return approvedCount > 0 ? `Apply ${approvedCount} Cleanups (Local Test Data)` : 'Apply Approved Cleanups (Local Test Data)';
+    }
+    const prefix = approvedCount > 0 ? `Apply ${approvedCount} Cleanups to Salesforce` : 'Apply Approved Cleanups to Salesforce';
+    return `${prefix} [${liveOrgBadgeText()}]`;
+  }
+
   function updateApplyButtonState() {
     const approvedCount = currentPreviews.filter(p => p.approved).length;
     applyCleanupsBtn.disabled = approvedCount === 0;
-    applyCleanupsBtn.textContent = approvedCount > 0 ? `Apply ${approvedCount} Cleanups (In-Memory)` : 'Apply Approved Cleanups (In-Memory)';
+    applyCleanupsBtn.textContent = applyCleanupButtonLabel(approvedCount);
+    applyCleanupsBtn.title = isSalesforceConnected
+      ? `Writes ${approvedCount} approved value(s) to Salesforce org ${activeOrgId || '(unknown)'} (${orgEnvironmentLabel()}).`
+      : 'Local test data only.';
+  }
+
+  function productionConfirmationModal(options) {
+    // Resolves true only when the operator types CONFIRM (Production) or accepts (non-Production).
+    return new Promise((resolve) => {
+      const overlay = document.createElement('div');
+      overlay.className = 'modal-overlay';
+      overlay.style.zIndex = '12000';
+      const requiresTyped = !!options.requiresTypedConfirmation;
+      overlay.innerHTML = `
+        <div class="modal-content" style="max-width:520px; width:92%;">
+          <div class="modal-header" style="display:flex; justify-content:space-between; align-items:center;">
+            <h3 style="margin:0; font-size:15px;">${escapeHtml(options.title || 'Confirm Live Salesforce Write')}</h3>
+            <button type="button" class="close-btn" id="prodConfirmClose">&times;</button>
+          </div>
+          <div class="modal-body" style="font-size:12px; line-height:1.5;">
+            <div style="margin-bottom:10px; padding:8px 10px; border-radius:6px; background:${requiresTyped ? '#fef2f2' : '#eff6ff'}; border:1px solid ${requiresTyped ? '#fecaca' : '#bfdbfe'}; color:${requiresTyped ? '#991b1b' : '#1e3a8a'};">
+              <strong>Connected org:</strong> ${escapeHtml(activeOrgName || '(unnamed)')}
+              &middot; <strong>Org ID:</strong> <code>${escapeHtml(activeOrgId || 'unknown')}</code>
+              &middot; <strong>Environment:</strong> ${escapeHtml(orgEnvironmentLabel())}
+            </div>
+            <p style="margin:0 0 10px 0;">${escapeHtml(options.message || 'This action writes to the connected Salesforce org.')}</p>
+            ${requiresTyped
+              ? `<p style="margin:0 0 6px 0; font-weight:600;">This is a PRODUCTION org. Type <code>CONFIRM</code> to enable the live action.</p>
+                 <input type="text" id="prodConfirmInput" autocomplete="off" placeholder="CONFIRM" style="width:100%; padding:6px 8px; border:1px solid #cbd5e1; border-radius:4px;">`
+              : ''}
+            <div id="prodConfirmError" class="pairing-feedback error hidden" style="margin-top:8px;"></div>
+          </div>
+          <div class="modal-footer" style="display:flex; justify-content:flex-end; gap:8px;">
+            <button type="button" class="btn btn-secondary btn-sm" id="prodConfirmCancel">Cancel</button>
+            <button type="button" class="btn btn-danger btn-sm" id="prodConfirmOk" ${requiresTyped ? 'disabled' : ''}>
+              ${escapeHtml(options.confirmLabel || 'Execute in Salesforce')}
+            </button>
+          </div>
+        </div>`;
+      document.body.appendChild(overlay);
+      const input = overlay.querySelector('#prodConfirmInput');
+      const okBtn = overlay.querySelector('#prodConfirmOk');
+      const close = (value) => { overlay.remove(); resolve(value); };
+      overlay.querySelector('#prodConfirmClose').addEventListener('click', () => close(false));
+      overlay.querySelector('#prodConfirmCancel').addEventListener('click', () => close(false));
+      if (input) {
+        input.addEventListener('input', () => {
+          okBtn.disabled = input.value.trim() !== 'CONFIRM';
+        });
+        input.focus();
+      }
+      okBtn.addEventListener('click', () => {
+        if (requiresTyped && (!input || input.value.trim() !== 'CONFIRM')) return;
+        close(input ? input.value.trim() : true);
+      });
+    });
+  }
+
+  function renderSalesforceFailureDetail(data) {
+    // Q-2: never hide failed counts, Salesforce error text or stale rejections.
+    const parts = [];
+    if (!data) return '';
+    if (typeof data.failedCount === 'number' && data.failedCount > 0) {
+      parts.push(`<div><strong>${data.failedCount} item(s) FAILED.</strong></div>`);
+      (data.salesforceErrors || []).slice(0, 5).forEach(msg => {
+        parts.push(`<div style="font-size:11px; color:#991b1b;">Salesforce: ${escapeHtml(msg)}</div>`);
+      });
+      (data.failedItems || []).slice(0, 5).forEach(item => {
+        parts.push(`<div style="font-size:11px; color:#991b1b;">${escapeHtml(item.recordId || '')} ${escapeHtml(item.fieldName || '')}: ${escapeHtml(item.error || '')}</div>`);
+      });
+    }
+    if (typeof data.staleRejectedCount === 'number' && data.staleRejectedCount > 0) {
+      parts.push(`<div><strong>${data.staleRejectedCount} record(s) REJECTED AS STALE</strong> (changed since the scan).</div>`);
+      (data.staleRejectedItems || []).slice(0, 5).forEach(item => {
+        parts.push(`<div style="font-size:11px; color:#92400e;">${escapeHtml(item.recordId || '')} ${escapeHtml(item.fieldName || '')}: expected ${escapeHtml(String(item.expectedValue))}, live ${escapeHtml(String(item.actualValue))}</div>`);
+      });
+    }
+    if (!parts.length) return '';
+    return `<div style="margin-top:8px; padding:8px 10px; border-radius:6px; background:#fffbeb; border:1px solid #fcd34d;">${parts.join('')}</div>`;
   }
 
   // 5. Apply Approved Cleanups
@@ -6421,18 +6682,83 @@ document.addEventListener('DOMContentLoaded', () => {
     const approved = currentPreviews.filter(p => p.approved);
     if (approved.length === 0) return;
 
+    // Remove any previous result banner
+    const priorBanner = document.getElementById('cleanupResultBanner');
+    if (priorBanner) priorBanner.remove();
+
+    const isLive = !!isSalesforceConnected;
+    // Q-2: live writes name the target Salesforce org instead of implying a local, in-memory action.
+    // Production additionally requires the operator to type CONFIRM.
+    let typedConfirmation = null;
+    if (isLive) {
+      const confirmed = await productionConfirmationModal({
+        title: 'Apply Approved Cleanups to Salesforce',
+        message: `About to write ${approved.length} approved field value(s) to live Salesforce records.`,
+        confirmLabel: 'Apply to Salesforce',
+        requiresTypedConfirmation: isProductionEnvironment(),
+      });
+      if (!confirmed) return;
+      typedConfirmation = typeof confirmed === 'string' ? confirmed : null;
+    }
+
     try {
       applyCleanupsBtn.disabled = true;
-      const res = await sendApiRequest(`/api/resolution/apply-cleanup?sObjectType=${sObjectType}`, {
+      const res = await sendApiRequest(`/api/resolution/apply-cleanup?sObjectType=${encodeURIComponent(sObjectType)}${isLive ? '&defaultRegion=' + encodeURIComponent(getEffectiveRegion()) : ''}`, {
         method: 'POST',
-        body: JSON.stringify(approved)
+        body: JSON.stringify(isLive
+          ? {
+              sObjectType,
+              // B-2: every item carries the exact value it was approved against.
+              items: approved.map(p => ({
+                recordId: p.recordId,
+                fieldName: p.fieldName,
+                currentValue: p.currentValue,
+                proposedValue: p.proposedValue,
+                issueType: p.issueType,
+                ruleApplied: p.ruleApplied,
+                approved: true
+              })),
+              defaultRegion: getEffectiveRegion(),
+              confirmProduction: typedConfirmation
+            }
+          : approved.map(p => ({
+              recordId: p.recordId,
+              fieldName: p.fieldName,
+              currentValue: p.currentValue,
+              proposedValue: p.proposedValue,
+              approved: true
+            })))
       });
 
-      alert(`Success: ${res.recordsModifiedCount} records modified in memory.\nAudit Log Operation ID: ${res.operationId}`);
+      const summary = isLive
+        ? `${res.recordsModifiedCount} record(s) updated in Salesforce (${res.status || 'UNKNOWN'}).`
+        : `${res.recordsModifiedCount} record(s) updated in local test data.`;
+      const banner = document.createElement('div');
+      banner.id = 'cleanupResultBanner';
+      banner.style.cssText = 'margin:10px 0; padding:10px 12px; border-radius:6px; font-size:12px; background:#f0fdf4; border:1px solid #bbf7d0; color:#166534;';
+      if (res.failedCount > 0 || res.staleRejectedCount > 0 || res.status === 'FAILED' || res.status === 'PARTIALLY_COMPLETED' || res.status === 'STALE_REJECTED') {
+        banner.style.background = '#fffbeb';
+        banner.style.border = '1px solid #fcd34d';
+        banner.style.color = '#92400e';
+      }
+      banner.innerHTML = `
+        <div><strong>${escapeHtml(isLive ? 'Salesforce cleanup result' : 'Local cleanup result')}:</strong> ${escapeHtml(res.status || '')}</div>
+        <div>${escapeHtml(summary)}</div>
+        <div style="font-size:11px;">Audit Log Operation ID: <code>${escapeHtml(res.operationId || '')}</code></div>
+        ${renderSalesforceFailureDetail(res)}
+      `;
+      diffTableContainer.parentElement.insertBefore(banner, diffTableContainer);
       // Re-scan
       scanBtn.click();
     } catch (err) {
-      alert('Error applying cleanups: ' + err.message);
+      const banner = document.createElement('div');
+      banner.id = 'cleanupResultBanner';
+      banner.style.cssText = 'margin:10px 0; padding:10px 12px; border-radius:6px; font-size:12px; background:#fef2f2; border:1px solid #fecaca; color:#991b1b;';
+      // Q-2: never swallow the Salesforce-side detail (failed counts, error text, stale rejections).
+      const failureDetail = renderSalesforceFailureDetail((err && err.payload) || null);
+      banner.innerHTML = `<strong>Cleanup failed:</strong> ${escapeHtml(err.message)}${failureDetail}`;
+      diffTableContainer.parentElement.insertBefore(banner, diffTableContainer);
+      applyCleanupsBtn.disabled = false;
     }
   });
 
@@ -6502,50 +6828,57 @@ document.addEventListener('DOMContentLoaded', () => {
     auditLogContainer.appendChild(table);
   }
 
-  // EXT-08: Reversal Preflight Handler with Flow/Trigger warnings
+  // EXT-08: Reversal Preflight Handler — honors backend canReverse=false honestly without fake rollback
   async function openReversalPreflight(opId, sObjectType, opTime) {
     try {
-      const res = await sendApiRequest(`/api/audit/reversal-preflight?sObjectType=${encodeURIComponent(sObjectType)}&recordId=0018W000024fQoHQAU&operationTimestampIso=${encodeURIComponent(opTime)}`, {
-        method: 'POST'
+      const res = await sendApiRequest('/api/audit/reversal-preflight', {
+        method: 'POST',
+        body: JSON.stringify({
+          transactionId: opId,
+          sObjectType: sObjectType,
+          operationTimestampIso: opTime
+        })
       });
 
-      if (res.concurrentModificationDetected) {
+      const canReverse = Boolean(res && res.canReverse === true);
+      if (res && res.concurrentModificationDetected) {
         confirmReversalBtn.classList.add('hidden');
         reversalModalBody.innerHTML = `
           <div class="safety-alert alert-danger" style="margin-bottom:12px; padding:10px; border-left:4px solid #ef4444; background:#fef2f2;">
             <strong style="color:#b91c1c;">REVERSAL BLOCKED: Concurrent Modification Detected</strong>
-            <p style="margin-top:6px; font-size:12px; color:#7f1d1d;">${escapeHtml(res.reason)}</p>
+            <p style="margin-top:6px; font-size:12px; color:#7f1d1d;">${escapeHtml(res.reason || 'Target records changed after this operation.')}</p>
           </div>
           <div style="font-size:12px; color:#64748b; line-height:1.4;">
-            <p><strong>Safety Rule:</strong> No guaranteed or instant rollback is permitted when target records have been altered in Salesforce after the original cleanup operation.</p>
+            <p><strong>Safety Rule:</strong> No guaranteed or instant rollback is permitted when target records have been altered in Salesforce after the original operation.</p>
           </div>
         `;
-      } else {
-        confirmReversalBtn.classList.remove('hidden');
-        confirmReversalBtn.onclick = () => {
-          alert('Compensating update initiated. Salesforce record values revalidated.');
-          hideReversalModal();
-        };
+      } else if (!canReverse) {
+        confirmReversalBtn.classList.add('hidden');
         reversalModalBody.innerHTML = `
           <div class="safety-alert alert-warning" style="margin-bottom:12px; padding:10px; border-left:4px solid #f59e0b; background:#fffbeb;">
-            <strong style="color:#b45309;">CRITICAL WARNING: Salesforce Side Effects</strong>
-            <p style="margin-top:6px; font-size:12px; color:#92400e;">
-              Salesforce updates are NOT guaranteed rollbacks. Reversing this change may trigger:
-            </p>
-            <ul style="margin: 6px 0 0 16px; font-size:12px; color:#92400e;">
-              <li>Salesforce Record-Triggered Flows & Processes</li>
-              <li>Apex Triggers & Validation Rules</li>
-              <li>Outbound Integration Messages & Webhooks</li>
-            </ul>
+            <strong style="color:#b45309;">Direct API Reversal Unavailable</strong>
+            <p style="margin-top:6px; font-size:12px; color:#92400e;">${escapeHtml((res && res.reason) || 'Salesforce native merges cannot be directly reversed via API.')}</p>
           </div>
-          <div style="font-size:12px; color:#334155; margin-bottom:8px; line-height:1.5;">
-            <p><strong>Preflight Revalidation:</strong> ${escapeHtml(res.reason)}</p>
-            <p><strong>Operation ID:</strong> <code>${escapeHtml(opId)}</code></p>
-            <p><strong>Target SObject:</strong> ${escapeHtml(sObjectType)}</p>
+          <div style="font-size:12px; color:#334155; margin-bottom:10px; line-height:1.5;">
+            <p><strong>Operation ID:</strong> <code>${escapeHtml(opId || 'N/A')}</code></p>
+            <p><strong>Target Object:</strong> ${escapeHtml(sObjectType || 'Unknown')}</p>
+            <p><strong>Recommended Action:</strong> ${escapeHtml((res && res.recommendedAction) || 'Use the Data Recovery & Undo Center to compare and restore field values from pre-merge snapshots.')}</p>
           </div>
-          <p style="font-size:12px; font-weight:600; color:#b91c1c;">
-            Do you confirm proceeding with this compensating update?
-          </p>
+          <button type="button" id="openRecoveryFromReversalBtn" class="btn btn-primary btn-sm">Open Data Recovery Center</button>
+        `;
+        const openRecBtn = document.getElementById('openRecoveryFromReversalBtn');
+        if (openRecBtn) {
+          openRecBtn.addEventListener('click', () => {
+            hideReversalModal();
+            if (navRecovery) navRecovery.click();
+          });
+        }
+      } else {
+        confirmReversalBtn.classList.add('hidden');
+        reversalModalBody.innerHTML = `
+          <div style="font-size:12px; color:#334155; line-height:1.5;">
+            <p>${escapeHtml((res && res.reason) || 'Use Data Recovery Center to restore approved snapshot field values.')}</p>
+          </div>
         `;
       }
       reversalModal.classList.remove('hidden');
@@ -6579,8 +6912,8 @@ document.addEventListener('DOMContentLoaded', () => {
       const summary = await sendApiRequest('/api/proposals/summary' + sourceParam);
       if (!summary) return;
 
-      const total = summary.total || 0;
-      const pending = summary.pending || 0;
+      const total = summary.totalProposals ?? summary.total ?? 0;
+      const pending = summary.pendingReview ?? summary.pending ?? 0;
       const approved = summary.approved || 0;
       const executed = summary.executed || 0;
       const closed = (summary.rejected || 0) + (summary.expired || 0);
@@ -7563,7 +7896,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!response) {
           reject(new Error('No response from extension background service worker.'));
         } else if (response.error) {
-          reject(new Error(response.error));
+          // Preserve the full backend payload (status/code/partial-merge details) on the error so
+          // callers can surface real Salesforce outcomes instead of a bare message.
+          const err = new Error(response.error);
+          err.payload = response;
+          err.code = response.code || null;
+          reject(err);
         } else {
           resolve(response);
         }
@@ -7572,11 +7910,12 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function escapeHtml(str) {
-    if (!str) return '';
+    if (str === null || str === undefined) return '';
     return String(str)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 });

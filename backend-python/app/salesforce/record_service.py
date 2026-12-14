@@ -9,6 +9,8 @@ from app.matching.field_eligibility import (
     is_system_or_technical_field,
     lookup_field_meta,
 )
+from app.core.config import settings
+from app.salesforce.domain_util import validate_sf_id, validate_sobject_name
 from app.salesforce.oauth import salesforce_oauth_service
 from app.salesforce.token_storage import oauth_token_storage
 
@@ -62,6 +64,36 @@ def _classify_namespace(name: str, is_custom: bool) -> Optional[str]:
     return None
 
 
+NATIVE_MERGE_OBJECTS = frozenset({"Account", "Contact", "Lead"})
+
+# Person accounts inherit a distinct data model behind the Account/Contact split: consolidating
+# them requires a migration plan, so they are never silently opt-in eligible.
+INDIVIDUAL_CONSOLIDATION_REFUSED = frozenset({"individual"})
+
+
+def is_custom_consolidation_opted_in(obj_name: str, allowlist: Optional[frozenset] = None) -> bool:
+    """
+    Non-native consolidation is only permitted for:
+      * custom objects (``*__c``) - the product's documented custom-object merge path, or
+      * standard objects explicitly opted in via DQM_CUSTOM_CONSOLIDATION_OBJECTS.
+
+    Standard objects without a native merge (Opportunity, Case, Campaign, Contract, ...) are
+    never silently consolidated: deleting their duplicates would cascade-delete master-detail
+    children (Finding B-1).
+    """
+    clean = (obj_name or "").strip()
+    if not clean:
+        return False
+    if clean.lower() in INDIVIDUAL_CONSOLIDATION_REFUSED:
+        return False
+    if clean in NATIVE_MERGE_OBJECTS:
+        return True
+    if clean.lower().endswith("__c"):
+        return True
+    tokens = allowlist if allowlist is not None else settings.custom_consolidation_allowlist
+    return clean.lower() in (tokens or frozenset())
+
+
 def evaluate_object_capabilities(raw: Dict[str, Any]) -> Dict[str, Any]:
     """Derives clear query/duplicate/merge capability flags from Salesforce Global Describe metadata."""
     name = str(raw.get("name") or "").strip()
@@ -104,16 +136,24 @@ def evaluate_object_capabilities(raw: Dict[str, Any]) -> Dict[str, Any]:
 
     dup_supported = queryable and retrieveable and not deprecated and not is_aux
 
-    native_merge = bool(sf_mergeable and name in {"Account", "Contact", "Lead"} and updateable and deletable)
+    native_merge = bool(sf_mergeable and name in NATIVE_MERGE_OBJECTS and updateable and deletable)
     if not dup_supported:
         merge_supported = False
         merge_strategy = "UNSUPPORTED"
     elif native_merge:
         merge_supported = True
         merge_strategy = "NATIVE_SOAP"
-    elif updateable and deletable:
+    elif updateable and deletable and is_custom_consolidation_opted_in(name):
         merge_supported = True
         merge_strategy = "CUSTOM_CONSOLIDATION"
+    elif updateable and deletable:
+        merge_supported = False
+        merge_strategy = "UNSUPPORTED"
+        unsupported_reasons.append(
+            f"{name} has no native Salesforce merge. Custom consolidation must be explicitly "
+            "opted in via DQM_CUSTOM_CONSOLIDATION_OBJECTS because deleting losing records can "
+            "cascade-delete related child records."
+        )
     else:
         merge_supported = False
         merge_strategy = "UNSUPPORTED"
@@ -355,6 +395,7 @@ class SalesforceLiveRecordService:
         if not token or not active:
             return self._offline_describe_fallback(canonical)
 
+        canonical = validate_sobject_name(canonical)
         url = f"{active.instance_url.rstrip('/')}/services/data/v60.0/sobjects/{canonical}/describe"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -521,7 +562,8 @@ class SalesforceLiveRecordService:
             elif "Id" in valid_fields:
                 order_clause = " ORDER BY Id ASC"
 
-        soql = f"SELECT {field_list_str} FROM {canonical}{order_clause} LIMIT {limit}"
+        safe_limit = max(1, min(int(limit or 200), 50000))
+        soql = f"SELECT {field_list_str} FROM {validate_sobject_name(canonical)}{order_clause} LIMIT {safe_limit}"
         url = f"{active.instance_url.rstrip('/')}/services/data/v60.0/query?q={quote(soql)}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -589,6 +631,8 @@ class SalesforceLiveRecordService:
         if not token or not active:
             return None
 
+        canonical = validate_sobject_name(canonical)
+        record_id = validate_sf_id(record_id, "recordId")
         url = f"{active.instance_url.rstrip('/')}/services/data/v60.0/sobjects/{canonical}/{record_id}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -633,6 +677,8 @@ class SalesforceLiveRecordService:
         if not patch_payload:
             return True
 
+        canonical = validate_sobject_name(canonical)
+        record_id = validate_sf_id(record_id, "recordId")
         url = f"{active.instance_url.rstrip('/')}/services/data/v60.0/sobjects/{canonical}/{record_id}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -640,12 +686,149 @@ class SalesforceLiveRecordService:
             "Accept": "application/json",
         }
 
+        # Wave 2 / F-4: all writes go through the API limit guard.
+        from app.scanning.api_limit_guard import api_limit_guard
+
         async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.patch(url, json=patch_payload, headers=headers)
+            resp = await api_limit_guard.request_with_protection(
+                org_id=active.org_id,
+                method="PATCH",
+                url=url,
+                headers=headers,
+                json_body=patch_payload,
+                client=client,
+                token_refresher=lambda: self.oauth_service.ensure_valid_access_token(),
+                is_scan=False,
+            )
             if resp.status_code in (200, 204):
                 self.clear_cache(canonical)
                 return True
             raise RuntimeError(f"Salesforce PATCH update failed (HTTP {resp.status_code}): {resp.text}")
+
+    async def update_records_bulk(
+        self,
+        s_object_type: str,
+        updates: List[Dict[str, Any]],
+        max_per_call: int = 200,
+    ) -> Dict[str, Any]:
+        """
+        Wave 2 / F-4: batches cleanup updates through the sObject Collections composite endpoint
+        (``PATCH /services/data/vXX.X/composite/sobjects``, <=200 records per call).
+
+        Describe metadata is resolved once for the whole batch and every call is routed through the
+        shared API limit guard.
+        """
+        from app.scanning.api_limit_guard import api_limit_guard
+
+        canonical = self.canonicalize_object(s_object_type)
+        if not updates:
+            return {"updatedCount": 0, "failedCount": 0, "batches": 0, "results": []}
+
+        active = self.token_storage.get_active_authorization()
+        if not active:
+            raise RuntimeError("Salesforce is not connected")
+        if active.is_mock:
+            raise PermissionError("Cannot execute live Salesforce mutation against a mock org fixture")
+        token = await self.oauth_service.ensure_valid_access_token()
+        if not token:
+            raise RuntimeError("Salesforce is not connected")
+
+        # Describe is fetched (and cached) ONCE for the whole batch, never per record.
+        try:
+            desc_meta = await self.describe_object(canonical)
+        except Exception:
+            desc_meta = None
+        meta_map = build_field_meta_map(desc_meta)
+
+        api_version = str(getattr(active, "verified_api_version", "") or "v60.0")
+        if not api_version.startswith("v"):
+            api_version = "v60.0"
+        url = f"{active.instance_url.rstrip('/')}/services/data/{api_version}/composite/sobjects"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+        sanitized: List[Dict[str, Any]] = []
+        for item in updates:
+            raw_id = str(item.get("Id") or item.get("recordId") or "").strip()
+            if not raw_id:
+                raise ValueError("recordId cannot be null or empty")
+            try:
+                rid = validate_sf_id(raw_id, "recordId")
+            except ValueError:
+                # Keep the caller's error contract: one bad id must not raise through the whole batch.
+                rid = raw_id
+            fields = item.get("fields") or {}
+            patch_payload = {
+                k: v for k, v in fields.items()
+                if is_survivorship_eligible_field(k, lookup_field_meta(k, meta_map))
+            }
+            if not patch_payload:
+                continue
+            sanitized.append({"id": rid, "fields": patch_payload})
+
+        safe_canonical = validate_sobject_name(canonical)
+        size = max(1, min(200, int(max_per_call)))
+        results: List[Dict[str, Any]] = []
+        updated = 0
+        failed = 0
+        batches = 0
+        sendable = list(sanitized)
+
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            for start in range(0, len(sendable), size):
+                # Refuse the write entirely (never partially) if the org is over the pause threshold.
+                api_limit_guard.ensure_write_allowed(active.org_id, operation="UPDATE_RECORDS_BULK")
+                batch = sendable[start:start + size]
+                batches += 1
+                body = {
+                    "allOrNone": False,
+                    "records": [
+                        {"attributes": {"type": safe_canonical}, "id": rec["id"], **rec["fields"]}
+                        for rec in batch
+                    ],
+                }
+                resp = await api_limit_guard.request_with_protection(
+                    org_id=active.org_id,
+                    method="PATCH",
+                    url=url,
+                    headers=headers,
+                    json_body=body,
+                    client=client,
+                    token_refresher=lambda: self.oauth_service.ensure_valid_access_token(),
+                    is_scan=False,
+                )
+                if resp.status_code not in (200, 201):
+                    raise RuntimeError(
+                        f"Salesforce sObject Collections update failed (HTTP {resp.status_code}): {resp.text}"
+                    )
+                payload = resp.json() if resp.content else []
+                if isinstance(payload, dict):
+                    payload = [payload]
+                for entry, rec in zip(payload, batch):
+                    ok = bool(entry.get("success")) if isinstance(entry, dict) else False
+                    if ok:
+                        updated += 1
+                    else:
+                        failed += 1
+                    results.append({
+                        "Id": rec["id"],
+                        "success": ok,
+                        "errors": (entry or {}).get("errors") if isinstance(entry, dict) else None,
+                    })
+
+        if updated:
+            self.clear_cache(canonical)
+        return {
+            "updatedCount": updated,
+            "failedCount": failed,
+            "batches": batches,
+            "batchSize": size,
+            "results": results,
+            "endpoint": "composite/sobjects",
+        }
 
     @staticmethod
     def _extract_record_display_label(rec: Dict[str, Any]) -> Optional[str]:

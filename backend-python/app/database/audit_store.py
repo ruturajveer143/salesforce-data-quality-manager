@@ -1,11 +1,25 @@
 import csv
 import io
 import json
+import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from sqlalchemy import func, or_
 from app.core.config import settings
 from app.database.connection import SessionLocal, init_db
 from app.database.models import FieldAuditEntryModel, MergeTransactionModel, OperationalEventModel
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_csv_cell(value: Any) -> Any:
+    """Neutralizes spreadsheet formula injection (CSV/DDE injection) on export."""
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    text = str(value)
+    if text and text[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + text
+    return text
 
 
 class PersistentAuditStore:
@@ -35,7 +49,7 @@ class PersistentAuditStore:
                             continue
                         tx_model = MergeTransactionModel(
                             transaction_id=tx_id,
-                            org_id=t.get("orgId", "00Dak000018GKPAEA4"),
+                            org_id=t.get("orgId") or "UNKNOWN_ORG",
                             sobject_type=t.get("sObjectType", "Account"),
                             master_record_id=t.get("masterRecordId", ""),
                             duplicate_record_ids=json.dumps(t.get("duplicateRecordIds", [])),
@@ -78,7 +92,7 @@ class PersistentAuditStore:
                             continue
                         op_model = OperationalEventModel(
                             operation_id=op_id,
-                            org_id=e.get("orgId", "00Dak000018GKPAEA4"),
+                            org_id=e.get("orgId") or "UNKNOWN_ORG",
                             timestamp=e.get("timestamp", datetime.now(timezone.utc).isoformat()),
                             sobject_type=e.get("sobjectType", "Account"),
                             operation_type=e.get("operationType", "LIVE_MERGE"),
@@ -101,7 +115,7 @@ class PersistentAuditStore:
         db = SessionLocal()
         try:
             tx_id = tx.get("transactionId")
-            org_id = tx.get("orgId", "00Dak000018GKPAEA4")
+            org_id = tx.get("orgId") or "UNKNOWN_ORG"
             s_obj = tx.get("sObjectType", "Account")
             master_id = tx.get("masterRecordId", "")
             dup_ids = tx.get("duplicateRecordIds", [])
@@ -196,6 +210,130 @@ class PersistentAuditStore:
         finally:
             db.close()
 
+    def query_transactions_paginated(
+        self,
+        page: int = 1,
+        page_size: int = 20,
+        org_id: Optional[str] = None,
+        search: Optional[str] = None,
+        s_object_type: Optional[str] = None,
+        status: Optional[str] = None,
+        sync_status: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        sort_by: Optional[str] = "date",
+        sort_direction: Optional[str] = "desc",
+    ) -> Dict[str, Any]:
+        db = SessionLocal()
+        try:
+            base_q = db.query(MergeTransactionModel)
+            if org_id:
+                base_q = base_q.filter(MergeTransactionModel.org_id == org_id)
+
+            q = base_q
+            if search and search.strip():
+                like_pat = f"%{search.strip().lower()}%"
+                q = q.filter(
+                    or_(
+                        func.lower(MergeTransactionModel.transaction_id).like(like_pat),
+                        func.lower(MergeTransactionModel.sobject_type).like(like_pat),
+                        func.lower(MergeTransactionModel.master_record_id).like(like_pat),
+                        func.lower(MergeTransactionModel.duplicate_record_ids).like(like_pat),
+                        func.lower(func.coalesce(MergeTransactionModel.error_message, "")).like(like_pat),
+                    )
+                )
+            if s_object_type and s_object_type.strip():
+                q = q.filter(func.lower(MergeTransactionModel.sobject_type) == s_object_type.strip().lower())
+            if status and status.strip():
+                st_norm = status.strip().upper()
+                if st_norm == "PARTIAL":
+                    q = q.filter(MergeTransactionModel.status.in_(["PARTIAL", "PARTIALLY_COMPLETED"]))
+                else:
+                    q = q.filter(func.upper(MergeTransactionModel.status) == st_norm)
+            if sync_status and sync_status.strip():
+                ss_norm = sync_status.strip().upper()
+                if ss_norm == "PENDING":
+                    q = q.filter(MergeTransactionModel.salesforce_sync_status.in_(["PENDING", "NOT_SYNCED"]))
+                else:
+                    q = q.filter(func.upper(MergeTransactionModel.salesforce_sync_status) == ss_norm)
+            if start_date and start_date.strip():
+                q = q.filter(MergeTransactionModel.created_at >= start_date.strip())
+            if end_date and end_date.strip():
+                end_bound = end_date.strip()
+                if len(end_bound) == 10:  # YYYY-MM-DD inclusive end-of-day
+                    end_bound = end_bound + "T23:59:59.999999+00:00"
+                q = q.filter(MergeTransactionModel.created_at <= end_bound)
+
+            all_matching = q.all()
+            total_elements = len(all_matching)
+            total_pages = max(1, math.ceil(total_elements / max(1, page_size))) if total_elements > 0 else 1
+
+            # Summary analytics computed across the active org's matching transactions
+            successful = 0
+            failed = 0
+            partial = 0
+            records_processed = 0
+            by_date: Dict[str, int] = {}
+            by_object: Dict[str, int] = {}
+            for row in all_matching:
+                rst = (row.status or "").upper()
+                if rst == "SUCCESS":
+                    successful += 1
+                elif rst in ("FAILED", "ERROR"):
+                    failed += 1
+                elif rst in ("PARTIAL", "PARTIALLY_COMPLETED", "UNCERTAIN"):
+                    partial += 1
+                try:
+                    dups = json.loads(row.duplicate_record_ids or "[]")
+                    dup_len = len(dups) if isinstance(dups, list) else 0
+                except Exception:
+                    dup_len = 0
+                records_processed += (1 if row.master_record_id and row.master_record_id != "NONE" else 0) + dup_len
+                day_key = str(row.created_at or "")[:10]
+                if len(day_key) == 10:
+                    by_date[day_key] = by_date.get(day_key, 0) + 1
+                obj_key = row.sobject_type or "Unknown"
+                by_object[obj_key] = by_object.get(obj_key, 0) + 1
+
+            completed_total = successful + failed + partial
+            success_rate = round((successful / completed_total) * 100.0, 1) if completed_total > 0 else 0.0
+
+            sort_key = (sort_by or "date").strip().lower()
+            is_asc = (sort_direction or "desc").strip().lower() == "asc"
+            if sort_key in ("duration", "durationms"):
+                col = MergeTransactionModel.duration_ms
+            elif sort_key == "status":
+                col = MergeTransactionModel.status
+            elif sort_key in ("object", "sobject", "sobjecttype"):
+                col = MergeTransactionModel.sobject_type
+            else:
+                col = MergeTransactionModel.created_at
+            q = q.order_by(col.asc() if is_asc else col.desc())
+
+            start = (max(1, page) - 1) * page_size
+            page_rows = q.offset(start).limit(page_size).all()
+
+            return {
+                "transactions": [t.to_dict() for t in page_rows],
+                "page": page,
+                "pageSize": page_size,
+                "totalPages": total_pages,
+                "totalElements": total_elements,
+                "totalCount": total_elements,
+                "summary": {
+                    "totalTransactions": total_elements,
+                    "successfulMerges": successful,
+                    "failedTransactions": failed,
+                    "partiallyCompleted": partial,
+                    "totalRecordsProcessed": records_processed,
+                    "successRate": success_rate,
+                    "byDate": by_date,
+                    "byObject": by_object,
+                },
+            }
+        finally:
+            db.close()
+
     def get_transaction(self, tx_id: str, org_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         db = SessionLocal()
         try:
@@ -219,13 +357,22 @@ class PersistentAuditStore:
         finally:
             db.close()
 
-    def update_sync_status(self, tx_id: str, remote_log_id: str, status: str = "SYNCED") -> bool:
+    def update_sync_status(
+        self,
+        tx_id: str,
+        remote_log_id: str,
+        status: str = "SYNCED",
+        org_id: Optional[str] = None,
+    ) -> bool:
         db = SessionLocal()
         try:
-            tx = db.query(MergeTransactionModel).filter(MergeTransactionModel.transaction_id == tx_id).first()
+            q = db.query(MergeTransactionModel).filter(MergeTransactionModel.transaction_id == tx_id)
+            if org_id:
+                q = q.filter(MergeTransactionModel.org_id == org_id)
+            tx = q.first()
             if tx:
                 tx.salesforce_sync_status = status
-                tx.remote_log_id = remote_log_id
+                tx.remote_log_id = remote_log_id or None
                 db.commit()
                 return True
             return False
@@ -235,7 +382,7 @@ class PersistentAuditStore:
         finally:
             db.close()
 
-    def get_sync_status(self, org_id: Optional[str] = None) -> Dict[str, int]:
+    def get_sync_status(self, org_id: Optional[str] = None, salesforce_connected: bool = False) -> Dict[str, Any]:
         db = SessionLocal()
         try:
             q = db.query(MergeTransactionModel)
@@ -248,6 +395,9 @@ class PersistentAuditStore:
                 "totalTransactions": total,
                 "syncedToSalesforce": synced,
                 "pendingSync": pending,
+                "syncedCount": synced,
+                "pendingCount": pending,
+                "salesforceConnected": salesforce_connected,
             }
         finally:
             db.close()
@@ -267,8 +417,44 @@ class PersistentAuditStore:
             ])
             for t in txs:
                 writer.writerow([
-                    t.transaction_id, t.org_id, t.sobject_type, t.master_record_id,
-                    t.duplicate_record_ids, t.status, t.duration_ms, t.created_at, t.salesforce_sync_status
+                    sanitize_csv_cell(t.transaction_id),
+                    sanitize_csv_cell(t.org_id),
+                    sanitize_csv_cell(t.sobject_type),
+                    sanitize_csv_cell(t.master_record_id),
+                    sanitize_csv_cell(t.duplicate_record_ids),
+                    sanitize_csv_cell(t.status),
+                    sanitize_csv_cell(t.duration_ms),
+                    sanitize_csv_cell(t.created_at),
+                    sanitize_csv_cell(t.salesforce_sync_status),
+                ])
+            return out.getvalue()
+        finally:
+            db.close()
+
+    def export_operational_events_csv(self, org_id: Optional[str] = None) -> str:
+        db = SessionLocal()
+        try:
+            q = db.query(OperationalEventModel)
+            if org_id:
+                q = q.filter(OperationalEventModel.org_id == org_id)
+            events = q.order_by(OperationalEventModel.timestamp.desc()).all()
+            out = io.StringIO()
+            writer = csv.writer(out, quoting=csv.QUOTE_MINIMAL)
+            writer.writerow([
+                "OperationId", "OrgId", "Timestamp", "SObjectType",
+                "OperationType", "RecordIds", "StorageMode", "FieldsModified", "Status"
+            ])
+            for e in events:
+                writer.writerow([
+                    sanitize_csv_cell(e.operation_id),
+                    sanitize_csv_cell(e.org_id),
+                    sanitize_csv_cell(e.timestamp),
+                    sanitize_csv_cell(e.sobject_type),
+                    sanitize_csv_cell(e.operation_type),
+                    sanitize_csv_cell(e.record_ids_representation),
+                    sanitize_csv_cell(e.storage_mode),
+                    sanitize_csv_cell(e.fields_modified),
+                    sanitize_csv_cell(e.status),
                 ])
             return out.getvalue()
         finally:
@@ -289,13 +475,28 @@ class PersistentAuditStore:
             for t in old_txs:
                 db.delete(t)
             op_q.delete(synchronize_session=False)
+
+            # Record a persistent operational audit event documenting the purge action itself
+            import secrets as _secrets
+            purge_event = OperationalEventModel(
+                operation_id=f"OP-PURGE-{_secrets.token_hex(6).upper()}",
+                org_id=org_id or "UNKNOWN_ORG",
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                sobject_type="AuditLog",
+                operation_type="AUDIT_PURGE",
+                record_ids_representation=f"retentionDays={max(0, retention_days)},purgedTransactions={purged}",
+                storage_mode="SYSTEM_AUDIT",
+                fields_modified="None",
+                status="SUCCESS",
+            )
+            db.add(purge_event)
             db.commit()
 
             rem_q = db.query(MergeTransactionModel)
             if org_id:
                 rem_q = rem_q.filter(MergeTransactionModel.org_id == org_id)
             remaining = rem_q.count()
-            return {"purgedCount": purged, "remainingCount": remaining}
+            return {"purgedCount": purged, "remainingCount": remaining, "auditLogged": True}
         except Exception:
             db.rollback()
             raise

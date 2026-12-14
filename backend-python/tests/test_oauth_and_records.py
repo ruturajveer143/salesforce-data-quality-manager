@@ -20,7 +20,7 @@ async def test_oauth_status_and_orgs():
         data = res_status.json()
         assert "connected" in data
         assert "orgId" in data
-        assert data["orgId"] == "00Dak000018GKPAEA4"
+        assert data["orgId"] == "00D000000000001AAA"
         assert data["environment"] == "DEVELOPER"
 
         # 2. Orgs list
@@ -29,7 +29,7 @@ async def test_oauth_status_and_orgs():
         orgs = res_orgs.json()
         assert isinstance(orgs, list)
         assert len(orgs) >= 1
-        dev_org = next((o for o in orgs if o["orgId"] == "00Dak000018GKPAEA4"), None)
+        dev_org = next((o for o in orgs if o["orgId"] == "00D000000000001AAA"), None)
         assert dev_org is not None
         assert dev_org["environment"] == "DEVELOPER"
         assert dev_org["isCurrent"] is True
@@ -48,22 +48,22 @@ async def test_org_detection_and_context():
         res_detect = await client.post(
             "/api/context/detect-org",
             json={
-                "hostname": "orgfarm-6487ad66d9-dev-ed.develop.my.salesforce.com",
-                "detectedOrgId": "00Dak000018GKPAEA4"
+                "hostname": "synthetic-dev-ed.develop.my.salesforce.com",
+                "detectedOrgId": "00D000000000001AAA"
             },
             headers=headers
         )
         assert res_detect.status_code == 200
         detect_data = res_detect.json()
         assert detect_data["status"] == "CONNECTED"
-        assert detect_data["orgId"] == "00Dak000018GKPAEA4"
+        assert detect_data["orgId"] == "00D000000000001AAA"
         assert detect_data["environment"] == "DEVELOPER"
 
         # Active org context
         res_active = await client.get("/api/context/active-org", headers=headers)
         assert res_active.status_code == 200
         act_data = res_active.json()
-        assert act_data["orgId"] == "00Dak000018GKPAEA4"
+        assert act_data["orgId"] == "00D000000000001AAA"
         assert act_data["environment"] == "DEVELOPER"
         assert act_data["isSandbox"] is False
 
@@ -95,7 +95,7 @@ async def test_mock_org_fixtures_lifecycle():
         assert res_unload.status_code == 200
         unload_data = res_unload.json()
         assert unload_data["status"] == "MOCK_FIXTURES_UNLOADED"
-        assert unload_data["activeOrg"]["orgId"] == "00Dak000018GKPAEA4"
+        assert unload_data["activeOrg"]["orgId"] == "00D000000000001AAA"
         assert unload_data["activeOrg"]["isMock"] is False
 
 
@@ -192,5 +192,5 @@ async def test_detect_org_authorization_required_and_expired_oauth_and_cache_iso
         oauth_token_storage.authorized_orgs.pop(temp_sbox_id, None)
         salesforce_record_service.clear_cache(org_id=temp_prod_id)
         salesforce_record_service.clear_cache(org_id=temp_sbox_id)
-        oauth_token_storage.set_active_org_id("00Dak000018GKPAEA4")
+        oauth_token_storage.set_active_org_id("00D000000000001AAA")
 
