@@ -374,6 +374,38 @@ class ScanWorkspace:
                 self._chunk_starts.append(s)
                 self._chunk_meta.append((s, e, int(cid)))
 
+    @staticmethod
+    def _durably_write_bytes(target: Path, data: bytes) -> None:
+        """
+        Wave 2 / F-1: writes a chunk file and does not return until the bytes are on stable storage.
+
+        The retrieval checkpoint is only advanced after this returns, so a crash can never leave a
+        checkpoint pointing at a chunk that was still sitting in the OS page cache.
+        """
+        tmp = target.with_name(target.name + ".partial")
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target)
+            # fsync the directory too so the rename itself survives a power loss on POSIX.
+            if os.name != "nt":
+                try:
+                    dir_fd = os.open(str(target.parent), os.O_RDONLY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                except OSError:
+                    pass
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+
     def append_record_chunk(self, chunk_id: int, start_idx: int, records: List[Dict[str, Any]]) -> str:
         """Encrypts and stores one batch of records (AES-256-GCM + zlib) and indexes chunk offsets in SQLite."""
         self.ensure_disk_headroom(1024 * 1024)
@@ -382,7 +414,7 @@ class ScanWorkspace:
         blob = self.crypto.encrypt_json(records, aad_label=rel_path)
         target = self.records_dir / file_name
         try:
-            target.write_bytes(blob)
+            self._durably_write_bytes(target, blob)
         except OSError as exc:
             if exc.errno == errno.ENOSPC:
                 raise WorkspaceStorageError(f"Disk full while writing encrypted record chunk {file_name}.") from exc
@@ -572,8 +604,34 @@ class ScanWorkspace:
                 (stage, raw_json, now),
             )
             conn.commit()
+        # Wave 2 / F-1: the checkpoint is the resume anchor, so it is fsync'ed and atomically
+        # replaced. A torn checkpoint is worse than a stale one.
         cp_file = self.checkpoints_dir / f"{stage}.json"
-        cp_file.write_text(raw_json, encoding="utf-8")
+        try:
+            self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_bytes(
+                cp_file, raw_json.encode("utf-8"), replace_budget_s=MANIFEST_IO_RETRY_BUDGET_S
+            )
+        except OSError:
+            # The SQLite copy above is already committed; the JSON mirror is best-effort.
+            pass
+
+    def persisted_chunk_stats(self) -> Dict[str, int]:
+        """
+        Ground truth for resume (Wave 2 / F-1): what is *actually* on disk + indexed, regardless of
+        what the manifest or checkpoint claim.
+        """
+        conn = self._get_conn()
+        with self._lock:
+            row = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(record_count), 0), COALESCE(MAX(chunk_id), -1) "
+                "FROM record_chunks"
+            ).fetchone()
+        return {
+            "chunkCount": int(row[0] or 0),
+            "recordCount": int(row[1] or 0),
+            "maxChunkId": int(row[2] if row[2] is not None else -1),
+        }
 
     def read_checkpoint(self, stage: str) -> Optional[Dict[str, Any]]:
         conn = self._get_conn()

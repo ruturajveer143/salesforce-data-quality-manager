@@ -26,6 +26,7 @@ from app.matching.field_eligibility import (
 from app.matching.matching_config import get_matching_config
 from app.matching.normalizers import NameStemmer
 from app.matching.rapid_matcher import MatchClassification, RapidIdentityMatcher
+from app.scanning.mp_workers import _cluster_match_label
 from app.matching.survivorship import FieldSurvivorshipEngine
 from app.quality.rules import DataQualityEngine
 from app.scanning.salesforce_retriever import ScanCancelledError
@@ -114,6 +115,7 @@ class ScalableDuplicateEngine:
         selected_fields: Optional[List[str]] = None,
         blocking_config: Optional[BlockingConfig] = None,
         default_region: str = "US",
+        enforce_explicit_country_code: bool = False,
         pipeline_config: Optional[ScalePipelineConfig] = None,
     ):
         self.workspace = workspace
@@ -122,6 +124,7 @@ class ScalableDuplicateEngine:
         self.selected_fields = normalize_selected_fields(selected_fields)
         self.blocking_config = blocking_config or BlockingConfig()
         self.default_region = default_region or "US"
+        self.enforce_explicit_country_code = bool(enforce_explicit_country_code)
         self.cfg = pipeline_config or ScalePipelineConfig()
 
         self.quality_issues_total = 0
@@ -159,6 +162,7 @@ class ScalableDuplicateEngine:
                 self.default_region,
                 match_weights,
                 int(self.cfg.index_partitions),
+                self.enforce_explicit_country_code,
             ),
         )
 
@@ -219,6 +223,7 @@ class ScalableDuplicateEngine:
             s_object_type=self.s_object_type,
             default_region=self.default_region,
             preview_cap=rem_cap,
+            enforce_explicit_country_code=self.enforce_explicit_country_code,
         )
         self.quality_issues_total += q_count
         if q_prevs and rem_cap > 0:
@@ -982,6 +987,7 @@ class ScalableDuplicateEngine:
                                 "clusterId": cluster_id,
                                 "confidenceScore": group_conf,
                                 "matchClassification": cluster_cls,
+                                "matchLabel": _cluster_match_label(cluster_cls, conflicting_fields),
                                 "matchingSignals": matching_signals,
                                 "responsibleFields": responsible_fields,
                                 "conflictingFields": conflicting_fields,

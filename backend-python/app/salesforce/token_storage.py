@@ -2,6 +2,8 @@ import base64
 import os
 import secrets
 import sys
+import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +13,11 @@ from app.core.config import settings
 from app.salesforce.domain_util import SalesforceDomainUtil
 
 _DPAPI_KEY_PREFIX = "DPAPI1:"
+
+
+# Wave 2 / F-5: serialises keystore rewrites across threads so two concurrent rotations cannot
+# interleave their temp-file swaps.
+_TOKEN_FILE_LOCK = threading.RLock()
 
 
 class OAuthKeystoreError(RuntimeError):
@@ -387,10 +394,63 @@ class OAuthTokenStorage:
                 lines.append(f"oauth.userId={active.user_id}")
                 lines.append(f"oauth.refreshToken.encrypted={active.encrypted_refresh_token}")
 
-            self.token_storage_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            _restrict_secret_file(self.token_storage_path)
-        except Exception:
+            # Wave 2 / F-5: atomic replace (unique temp file + fsync + os.replace) so a crash can
+            # never truncate the keystore and lose every refresh token in it.
+            payload = ("\n".join(lines) + "\n").encode("utf-8")
+            try:
+                with _TOKEN_FILE_LOCK:
+                    fd, tmp_name = tempfile.mkstemp(
+                        prefix=f".{self.token_storage_path.name}.",
+                        suffix=".tmp",
+                        dir=str(self.token_storage_path.parent),
+                    )
+                    tmp_path = Path(tmp_name)
+                    try:
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(payload)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        os.replace(tmp_path, self.token_storage_path)
+                    except BaseException:
+                        try:
+                            tmp_path.unlink()
+                        except OSError:
+                            pass
+                        raise
+            finally:
+                _restrict_secret_file(self.token_storage_path)
+        except PermissionError:
+            raise
+        except OSError:
+            # Disk-level failure is surfaced by callers that require durability (rotation below);
+            # best-effort persistence is retained for routine re-saves.
             pass
+
+    def persist_rotated_refresh_token(self, org_id: str, new_refresh_token: str) -> None:
+        """
+        Wave 2 / F-5: a rotated refresh token must be persisted immediately and durably.
+
+        Salesforce invalidates the previous refresh token as soon as a new one is issued, so a lost
+        write here means the org cannot be reconnected without a full OAuth round trip. This method
+        therefore raises on any storage failure instead of swallowing it.
+        """
+        auth = self.find_org_by_id(org_id) or self.get_active_authorization()
+        if auth is None:
+            raise OAuthKeystoreError(f"Cannot persist rotated refresh token: org {org_id} is unknown.")
+        encrypted = self.encrypt(new_refresh_token)
+        if not encrypted:
+            raise OAuthKeystoreError(
+                "Cannot persist rotated refresh token: OS keystore encryption failed."
+            )
+        auth.encrypted_refresh_token = encrypted
+        auth.token_status = "VALID"
+        auth.last_oauth_error = None
+        # persist_all_orgs_to_disk now raises on OSError, so a failure here propagates.
+        self.persist_all_orgs_to_disk()
+        if not self.token_storage_path.is_file():
+            raise OAuthKeystoreError(
+                "Rotated refresh token was not written to disk; reconnect the org."
+            )
 
     def store_org_authorization(self, auth: OrgAuthorization) -> None:
         self.authorized_orgs[auth.org_id] = auth

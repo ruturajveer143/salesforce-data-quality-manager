@@ -133,6 +133,30 @@ class BulkMergeJobModel(Base):
     items = relationship("BulkMergeItemModel", back_populates="job", cascade="all, delete-orphan", order_by="BulkMergeItemModel.item_order")
 
 
+class ExecutionProposalModel(Base):
+    """Wave 2 / B-5: durable proposal + approval state so a restart never resurrects a pending gate."""
+    __tablename__ = "execution_proposals"
+
+    proposal_id = Column(String(64), primary_key=True)
+    org_id = Column(String(32), nullable=True, index=True)
+    scan_id = Column(String(64), nullable=True, index=True)
+    s_object_type = Column(String(64), nullable=False)
+    proposal_type = Column(String(32), nullable=False)
+    cluster_id = Column(String(64), nullable=True)
+    master_record_id = Column(String(32), nullable=True)
+    secondary_record_ids_json = Column(Text, nullable=False, default="[]")
+    confidence_score = Column(Integer, nullable=False, default=0)
+    match_label = Column(String(32), nullable=False, default="review_required")
+    risk_level = Column(String(32), nullable=False, default="MEDIUM")
+    status = Column(String(32), nullable=False, default="PENDING_REVIEW", index=True)
+    proposed_at = Column(String(64), nullable=True)
+    approved_at = Column(String(64), nullable=True)
+    approved_by = Column(String(128), nullable=True)
+    executed_at = Column(String(64), nullable=True)
+    user_notes = Column(Text, nullable=True)
+    payload_json = Column(Text, nullable=False, default="{}")
+
+
 class BulkMergeItemModel(Base):
     __tablename__ = "bulk_merge_items"
 
@@ -144,6 +168,9 @@ class BulkMergeItemModel(Base):
     victim_record_ids_json = Column(Text, nullable=False, default="[]")
     merged_victim_ids_json = Column(Text, nullable=False, default="[]")
     confidence_score = Column(Integer, nullable=False, default=0)
+    # Wave 2 / B-4: the matcher's label is persisted, and re-enforced on every restart.
+    match_label = Column(String(32), nullable=False, default="review_required")
+    hard_conflicts_json = Column(Text, nullable=False, default="[]")
     surviving_fields_json = Column(Text, nullable=False, default="{}")
     field_changes_json = Column(Text, nullable=False, default="[]")
     status = Column(String(32), nullable=False, default="PENDING")

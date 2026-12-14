@@ -275,13 +275,27 @@ async def get_supported_objects():
         return ["Account", "Contact", "Lead"]
 
 
+DEV_MODE_DISABLED_RESPONSE = {
+    "error": "DEV_MODE_DISABLED: mock org fixtures require DQM_DEV_MODE=1",
+    "code": "DEV_MODE_DISABLED",
+}
+
+
 @router.get("/api/fixtures/mock-orgs")
 async def get_mock_org_fixtures():
+    from app.core.config import settings
+
+    if not settings.dev_mode:
+        return JSONResponse(status_code=404, content=DEV_MODE_DISABLED_RESPONSE)
     return multi_org_manager.get_mock_fixtures()
 
 
 @router.post("/api/fixtures/mock-orgs/load")
 async def load_mock_org_fixtures():
+    from app.core.config import settings
+
+    if not settings.dev_mode:
+        return JSONResponse(status_code=403, content=DEV_MODE_DISABLED_RESPONSE)
     return multi_org_manager.load_mock_fixtures()
 
 

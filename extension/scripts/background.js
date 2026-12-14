@@ -1309,6 +1309,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // 6. Authenticated Local Loopback API Executor
 // ---------------------------------------------------------------------------
 
+/**
+ * Wave 1 (Q-2): a non-2xx JSON response must not look like a success payload.
+ * Return the parsed body (so status-specific detail survives) but mark it as an error,
+ * propagating the backend `code` and the HTTP status for the side panel to display.
+ */
+function finalizeApiResponse(response, body) {
+  if (response.ok) return body;
+  if (body && typeof body === 'object') {
+    return {
+      ...body,
+      error: body.error || body.message || `Backend request failed (HTTP ${response.status})`,
+      code: body.code || `HTTP_${response.status}`,
+      httpStatus: response.status,
+    };
+  }
+  return { error: `Backend request failed (HTTP ${response.status})`, httpStatus: response.status };
+}
+
 async function executeApiRequest(endpoint, options = {}) {
   if (typeof options === 'string') {
     options = { method: options };
@@ -1345,7 +1363,7 @@ async function executeApiRequest(endpoint, options = {}) {
       const retry = await fetch(url, { ...options, headers });
       const retryType = retry.headers.get('content-type') || '';
       if (retryType.includes('application/json')) {
-        return retry.json();
+        return finalizeApiResponse(retry, await retry.json());
       }
       return { isText: true, data: await retry.text() };
     }
@@ -1353,7 +1371,7 @@ async function executeApiRequest(endpoint, options = {}) {
 
   const contentType = response.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
-    return response.json();
+    return finalizeApiResponse(response, await response.json());
   }
   return { isText: true, data: await response.text() };
 }

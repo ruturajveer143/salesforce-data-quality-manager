@@ -197,6 +197,7 @@ class ScanJobManager:
         s_object_type: str,
         org_id: str,
         default_region: str = "US",
+        enforce_explicit_country_code: bool = False,
         selected_fields: Optional[List[str]] = None,
         blocking_strategies: Optional[List[str]] = None,
         max_block_size: int = 50,
@@ -235,6 +236,7 @@ class ScanJobManager:
                 "retrievalStrategyRequested": (retrieval_strategy or "AUTO").upper(),
                 "retrievalStrategyUsed": None,
                 "defaultRegion": default_region or "US",
+                "enforceExplicitCountryCode": bool(enforce_explicit_country_code),
                 "selectedFieldsUsed": sel_norm,
                 "blockingStrategies": blocking_strategies,
                 "maxBlockSize": int(max_block_size or 50),
@@ -456,6 +458,7 @@ class ScanJobManager:
                 selected_fields=job.get("selectedFieldsUsed") or None,
                 blocking_config=bcfg,
                 default_region=str(job.get("defaultRegion") or "US"),
+                enforce_explicit_country_code=bool(job.get("enforceExplicitCountryCode")),
                 pipeline_config=ScalePipelineConfig(chunk_size=chunk_sz),
             )
 
@@ -873,6 +876,35 @@ class ScanJobManager:
             "minScore": min_score,
             "items": items,
         }
+
+    def canonical_object(self, scan_id: str) -> Optional[str]:
+        """Canonical sObjectType a scan job covers (used to bind bulk merge to the right object)."""
+        job = self.get_job(scan_id)
+        return str(job.get("sObjectType") or "") or None if job else None
+
+    def get_all_clusters(self, scan_id: str) -> List[Dict[str, Any]]:
+        """
+        Materialises every cluster of a completed scan (used by the bulk-merge staging path).
+
+        Reads the persisted, encrypted cluster batches page by page so this never requires the
+        full cluster set to be resident in memory at once.
+        """
+        job = self.get_job(scan_id)
+        if not job:
+            raise FileNotFoundError(f"Scan job '{scan_id}' not found.")
+        ws = self._get_or_open_workspace(scan_id, create=False)
+        out: List[Dict[str, Any]] = []
+        page = 1
+        page_size = 200
+        while True:
+            batch, total, _ = ws.query_clusters_page(
+                page=page, page_size=page_size, sort_by="score_desc"
+            )
+            out.extend(batch)
+            if not batch or len(out) >= total:
+                break
+            page += 1
+        return out
 
     def get_cluster(self, scan_id: str, cluster_id: str) -> Optional[Dict[str, Any]]:
         job = self.get_job(scan_id)

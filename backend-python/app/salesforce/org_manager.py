@@ -28,9 +28,19 @@ class MultiOrgManager:
         self.token_storage = token_storage or oauth_token_storage
 
     def get_mock_fixtures(self) -> List[Dict]:
-        return MOCK_ORG_FIXTURES
+        """Wave 2 / X-1: fixtures are invisible unless DQM_DEV_MODE=1."""
+        from app.core.config import settings
+
+        return list(MOCK_ORG_FIXTURES) if settings.dev_mode else []
 
     def load_mock_fixtures(self) -> Dict:
+        from app.core.config import settings
+
+        if not settings.dev_mode:
+            raise PermissionError(
+                "DEV_MODE_DISABLED: mock org fixtures require DQM_DEV_MODE=1. "
+                "Fixture orgs are never loaded in a production install."
+            )
         for f in MOCK_ORG_FIXTURES:
             auth = OrgAuthorization(f["orgId"], f["instanceUrl"], f["environment"])
             auth.org_name = f["orgName"]

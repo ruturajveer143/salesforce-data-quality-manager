@@ -158,8 +158,10 @@ class SalesforceScaleRetriever:
         valid_fields = {f["name"] for f in (describe_meta or {}).get("fields", []) if f.get("name")}
         order_clause = ""
         if not canonical.endswith("__mdt"):
+            # Wave 2 / F-2: a total order is mandatory. (CreatedDate, Id) is stable and unique, which
+            # makes keyset resumption safe when a query locator expires mid-scan.
             if "CreatedDate" in valid_fields:
-                order_clause = " ORDER BY CreatedDate ASC"
+                order_clause = " ORDER BY CreatedDate ASC, Id ASC"
             elif "Id" in valid_fields:
                 order_clause = " ORDER BY Id ASC"
         limit_clause = f" LIMIT {int(max_records)}" if (max_records and int(max_records) > 0) else ""
@@ -280,6 +282,77 @@ class SalesforceScaleRetriever:
             if asyncio.iscoroutine(res):
                 await res
 
+    @staticmethod
+    def _keyset_where(describe_meta: Optional[Dict[str, Any]], last_created, last_id) -> Optional[str]:
+        """
+        Wave 2 / F-2: builds an anti-lexicographic keyset predicate for
+        ``ORDER BY CreatedDate ASC, Id ASC``. Returns None when keyset resume is impossible.
+        """
+        if not last_id:
+            return None
+        fields = {f.get("name") for f in (describe_meta or {}).get("fields", []) if f.get("name")}
+        ident = f"'{str(last_id).replace(chr(39), '')}'"
+        if last_created and "CreatedDate" in fields:
+            ts = str(last_created).strip().replace("+0000", "Z").replace("'", "")
+            # SOQL requires datetime literals to be quoted.
+            if not (ts.startswith("'") or ts.endswith("'")):
+                ts = f"'{ts}'"
+            return f"(CreatedDate > {ts} OR (CreatedDate = {ts} AND Id > {ident}))"
+        if last_created and "CreatedDate" not in fields:
+            return f"Id > {ident}"
+        return None
+
+    @staticmethod
+    def _apply_keyset(
+        soql: str, describe_meta: Optional[Dict[str, Any]], last_created, last_id
+    ) -> Optional[str]:
+        """Injects the keyset predicate into a SELECT ... FROM <obj> [WHERE ...] [ORDER BY ...] query."""
+        where = SalesforceScaleRetriever._keyset_where(describe_meta, last_created, last_id)
+        if not where:
+            return None
+        upper = soql.upper()
+        if " WHERE " in upper:
+            return None  # existing filter: fall back to skip-count resume rather than nest predicates
+        head, sep, tail = soql.partition(" FROM ")
+        if not sep:
+            return None
+        obj, _, rest = tail.partition(" ")
+        rest = rest.lstrip()
+        pieces = [f"{head} FROM {obj}", "WHERE", where]
+        if rest:
+            pieces.append(rest)
+        return " ".join(pieces)
+
+    async def _reconcile_checkpoint_with_disk(
+        self, workspace: Any, checkpoint: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """
+        Wave 2 / F-1: the checkpoint may have failed to advance after a chunk was already fsynced,
+        or may claim more than is actually on disk. Rebuild the counters from persisted chunks so a
+        resumed scan neither drops nor duplicates records.
+        """
+        stats_fn = getattr(workspace, "persisted_chunk_stats", None)
+        if stats_fn is None:
+            return checkpoint
+        try:
+            stats = stats_fn()
+        except Exception:
+            return checkpoint
+        disk_records = int(stats.get("recordCount") or 0)
+        cp_records = int(checkpoint.get("retrievedCount") or 0)
+        cp_chunk = int(checkpoint.get("nextChunkId") or 0)
+        disk_chunks = int(stats.get("chunkCount") or 0)
+        if disk_records == cp_records and disk_chunks == cp_chunk:
+            return checkpoint
+        reconciled = dict(checkpoint)
+        reconciled["retrievedCount"] = disk_records
+        reconciled["nextChunkId"] = disk_chunks
+        reconciled["reconciledFromDisk"] = True
+        if disk_records != cp_records:
+            # The persisted chunk store is authoritative; never re-derive progress from the manifest.
+            reconciled["droppedRecordCount"] = max(0, cp_records - disk_records)
+        return reconciled
+
     async def _retrieve_rest_cursor(
         self,
         client: httpx.AsyncClient,
@@ -294,20 +367,30 @@ class SalesforceScaleRetriever:
         on_chunk: Optional[Callable],
         on_progress: Optional[Callable],
         cancel_check: Optional[Callable[[], bool]],
+        describe_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         _, token = await self._get_active_credentials(org_id)
+        checkpoint = await self._reconcile_checkpoint_with_disk(workspace, checkpoint or {})
         next_cursor = checkpoint.get("nextRecordsUrl")
         next_chunk_id = int(checkpoint.get("nextChunkId", 0))
         retrieved_count = int(checkpoint.get("retrievedCount", 0))
+        last_created = checkpoint.get("lastCreatedDate")
+        last_id = checkpoint.get("lastId")
         cursor_restarted = False
+        # F-2: on a locator expiry we resume with keyset pagination, never by skipping by offset.
+        keyset_resume = bool(checkpoint.get("keysetResume"))
+        skip_already_persisted = int(checkpoint.get("skipAlreadyPersisted") or 0)
 
-        if next_cursor:
+        if next_cursor and not keyset_resume:
             url = next_cursor if next_cursor.startswith("http") else f"{instance_url}{next_cursor}"
         else:
-            url = f"{instance_url}/services/data/v60.0/query?q={quote(soql)}"
+            effective_soql = self._apply_keyset(soql, describe_meta, last_created, last_id)
+            if not effective_soql:
+                effective_soql = soql
+                skip_already_persisted = max(skip_already_persisted, retrieved_count) if keyset_resume else skip_already_persisted
+            url = f"{instance_url}/services/data/v60.0/query?q={quote(effective_soql)}"
 
         buffer: List[Dict[str, Any]] = []
-        skip_already_persisted = 0
 
         while url:
             if cancel_check and cancel_check():
@@ -330,9 +413,17 @@ class SalesforceScaleRetriever:
                 body_up = resp.text.upper()
                 if "INVALID_QUERY_LOCATOR" in body_up or resp.status_code in (404, 410):
                     cursor_restarted = True
-                    skip_already_persisted = retrieved_count
+                    keyset_resume = True
                     next_cursor = None
-                    url = f"{instance_url}/services/data/v60.0/query?q={quote(soql)}"
+                    resumed_soql = self._apply_keyset(soql, describe_meta, last_created, last_id)
+                    if resumed_soql:
+                        # F-2: re-issue the query from (lastCreatedDate, lastId) instead of skipping
+                        # an offset, so no record can be dropped or read twice.
+                        url = f"{instance_url}/services/data/v60.0/query?q={quote(resumed_soql)}"
+                    else:
+                        # No usable key: fall back to a full re-read and skip what is already stored.
+                        skip_already_persisted = retrieved_count
+                        url = f"{instance_url}/services/data/v60.0/query?q={quote(soql)}"
                     continue
 
             if resp.status_code != 200:
@@ -354,8 +445,11 @@ class SalesforceScaleRetriever:
                 rec = dict(raw)
                 rec.pop("attributes", None)
                 buffer.append(rec)
+                last_created = rec.get("CreatedDate") or last_created
+                last_id = rec.get("Id") or last_id
 
                 if len(buffer) >= chunk_size:
+                    # F-1: on_chunk must persist + fsync the chunk before we count it.
                     await self._emit_chunk(on_chunk, buffer, next_chunk_id, expected_total, "REST")
                     retrieved_count += len(buffer)
                     next_chunk_id += 1
@@ -379,7 +473,12 @@ class SalesforceScaleRetriever:
                 "retrievedCount": retrieved_count,
                 "expectedTotal": expected_total if expected_total is not None else retrieved_count,
                 "completed": not bool(next_cursor),
+                "lastCreatedDate": last_created,
+                "lastId": last_id,
+                "keysetResume": bool(keyset_resume or cursor_restarted),
+                "skipAlreadyPersisted": skip_already_persisted,
             }
+            # The checkpoint is written only after every chunk of this page has been fsynced.
             workspace.write_checkpoint("retrieval", cp)
             await self._emit_progress(on_progress, cp)
 

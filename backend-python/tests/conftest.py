@@ -24,6 +24,9 @@ from urllib.parse import parse_qs, urlparse
 
 _PYTEST_DQM_DIR = tempfile.mkdtemp(prefix="dqm_pytest_")
 os.environ["DQM_DIR"] = _PYTEST_DQM_DIR
+# Wave 2 (X-1) gates mock org fixtures + seeded sample records behind DQM_DEV_MODE=1 (off by
+# default in production). The offline test suite exercises those paths, so it opts in explicitly.
+os.environ.setdefault("DQM_DEV_MODE", "1")
 atexit.register(shutil.rmtree, _PYTEST_DQM_DIR, ignore_errors=True)
 
 import httpx
@@ -96,6 +99,9 @@ def _seed_synthetic_dev_org() -> None:
     auth.is_mock = False
     auth.token_status = "VALID"
     auth.last_oauth_error = None
+    # Finding B-5: approvals must be attributable to the authenticated Salesforce identity.
+    auth.user_id = "005000000000001AAA"
+    auth.username = "synthetic.integration@example.com"
     auth.set_session_tokens(SYNTHETIC_DEV_TOKEN, 7200)
     oauth_token_storage.set_active_org_id(SYNTHETIC_DEV_ORG_ID)
 

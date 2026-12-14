@@ -15,12 +15,62 @@ from app.matching.field_eligibility import (
     lookup_field_meta,
 )
 from app.matching.survivorship import FieldSurvivorshipEngine
+from app.quality.rules import DataQualityEngine
 from app.salesforce.oauth import salesforce_oauth_service
 from app.salesforce.record_service import evaluate_object_capabilities, salesforce_record_service
-from app.salesforce.soap_merge import salesforce_soap_merge_client
+from app.salesforce.soap_merge import (
+    SOAP_MAX_VICTIMS_PER_CALL,
+    CascadeDeleteBlockedError,
+    MergeExecutionError,
+    SalesforceSoapMergeClient,
+    StaleRecordError,
+    salesforce_soap_merge_client,
+)
 from app.salesforce.token_storage import oauth_token_storage
 
 router = APIRouter(tags=["Proposals & Execution"])
+
+
+def is_production_org(authorization: Any) -> bool:
+    """
+    True when the connected org is a real Production (non-sandbox, non-developer) org.
+    Fails closed: an unknown environment is treated as Production so live merges require CONFIRM.
+    """
+    if authorization is None:
+        return False
+    environment = str(getattr(authorization, "environment", "") or "").strip().upper()
+    if environment == "SANDBOX":
+        return False
+    if environment == "DEVELOPER":
+        return False
+    return True
+
+
+def requires_typed_production_confirmation(authorization: Any) -> bool:
+    """Live writes to Production require the operator to type the literal string CONFIRM."""
+    return is_production_org(authorization)
+
+
+def _production_confirmation_error(authorization: Any = None) -> JSONResponse:
+    """409-style refusal body that the side panel renders verbatim (org identity + what to type)."""
+    org_id = str(getattr(authorization, "org_id", "") or "") if authorization is not None else ""
+    environment = str(getattr(authorization, "environment", "") or "") if authorization is not None else ""
+    if not environment:
+        environment = "PRODUCTION"
+    return JSONResponse(
+        status_code=403,
+        content={
+            "error": (
+                "PRODUCTION_CONFIRMATION_REQUIRED: the connected org is Production "
+                f"({org_id or 'unknown org'}). Type CONFIRM to authorize this live write."
+            ),
+            "code": "PRODUCTION_CONFIRMATION_REQUIRED",
+            "requiresTypedConfirmation": "CONFIRM",
+            "orgId": org_id or None,
+            "orgEnvironment": environment,
+            "isProduction": True,
+        },
+    )
 
 
 class ApproveRejectPayload(BaseModel):
@@ -571,6 +621,16 @@ async def resolution_merge_proposal(
         k: v for k, v in user_overrides.items()
         if is_survivorship_eligible_field(k, lookup_field_meta(k, meta_map))
     }
+    # B-2: snapshot the exact preview values used to build this plan. Execution verifies these
+    # against Salesforce and reuses them (never silently re-derives).
+    prop.preview_values = {
+        r.get("Id"): {k: v for k, v in r.items() if k != "attributes"}
+        for r in records if r.get("Id")
+    }
+    prop.expected_original_values = {
+        rid: dict(vals) for rid, vals in prop.preview_values.items()
+    }
+    prop.requires_production_confirmation = requires_typed_production_confirmation(active_auth)
     proposal_engine.proposals[prop_id] = prop
 
     res_dict = prop.to_dict()
@@ -597,10 +657,17 @@ async def resolution_merge_proposal(
     res_dict["relatedObjectSummaries"] = related_summaries
     res_dict["relatedRecordImpacts"] = related_impacts
     res_dict["mergeStrategy"] = caps.get("mergeStrategy", "NATIVE_SOAP")
+    res_dict["orgId"] = active_org_id
+    res_dict["orgEnvironment"] = active_auth.environment if active_auth else None
+    res_dict["isProduction"] = is_production_org(active_auth)
+    res_dict["requiresProductionConfirmation"] = requires_typed_production_confirmation(active_auth)
     res_dict["safetyNotice"] = (
-        "Native Salesforce CRM merge transfers supported Opportunities, Cases, Contacts, and Tasks to the kept record and moves merged records to the Recycle Bin."
+        "Native Salesforce CRM merge transfers supported Opportunities, Cases, Contacts, and Tasks "
+        "to the kept record and moves merged records to the Recycle Bin."
         if is_native_strategy
-        else "Custom object consolidation updates selected fields on the record to keep, moves supported child relationships, and removes duplicates cleanly."
+        else "Custom object consolidation updates selected fields on the record to keep, reparents "
+             "lookup children, and deletes duplicates. It is REFUSED if any losing record owns "
+             "cascade-delete (master-detail) children."
     )
     return res_dict
 
@@ -707,6 +774,11 @@ async def resolution_execute_merge(
     raw_prop_id = body.get("proposalId")
     prop_id = str(raw_prop_id).strip() if raw_prop_id not in (None, "") else None
     user_confirmed = body.get("userConfirmed")
+    typed_confirmation = body.get("confirmProduction")
+    expected_original_values = body.get("expectedOriginalValues") if isinstance(body.get("expectedOriginalValues"), dict) else None
+    snapshot_records = body.get("records") if isinstance(body.get("records"), list) else None
+    # Execution may only reuse the values the operator actually previewed (never live re-derivation).
+    preview_values = body.get("previewValues") if isinstance(body.get("previewValues"), dict) else None
 
     # 1. Require strict boolean true (reject omitted, null, false, strings, integers)
     if user_confirmed is not True:
@@ -730,6 +802,8 @@ async def resolution_execute_merge(
             status_code=403,
             content={"error": "Live merge execution is forbidden on mock org fixtures", "code": "MOCK_ORG_FORBIDDEN"},
         )
+    if requires_typed_production_confirmation(active) and typed_confirmation != "CONFIRM":
+        return _production_confirmation_error(active)
     active_org_id = active.org_id
 
     # 3. Require explicit clusterId and valid distinct record IDs on every live merge
@@ -894,13 +968,29 @@ async def resolution_execute_merge(
 
     tx_id = f"TX-MERGE-{secrets.token_hex(6).upper()}"
     t0 = time.time()
+    # B-3: track every record Salesforce confirmed as merged so a later round failure is audited
+    # as PARTIAL with the exact surviving set, never as a blanket FAILED.
+    merged_confirmed: List[str] = []
 
     try:
+        # B-2/Q-3: the scan-time snapshot the operator approved must still match Salesforce, and the
+        # master preview values used to compute the patch must be unchanged.
+        master_preview = None
+        if preview_values:
+            master_preview = preview_values.get(master_id) or preview_values.get(str(master_id))
+            if isinstance(master_preview, dict) and isinstance(master_preview.get("fields"), dict):
+                master_preview = master_preview["fields"]
         res = await salesforce_soap_merge_client.execute_native_merge(
             s_object_type=canonical_obj,
             master_record_id=master_id,
             secondary_record_ids=victims,
-            surviving_fields=effective_patch
+            surviving_fields=effective_patch,
+            expected_original_values=expected_original_values,
+            master_preview_values=master_preview if isinstance(master_preview, dict) else None,
+            records_for_snapshot=snapshot_records,
+            progress_callback=_merged_progress_recorder(
+                merged_confirmed, active_org_id, canonical_obj, master_id, victims
+            ),
         )
         duration_ms = int(res.get("durationMs") or ((time.time() - t0) * 1000))
         audit_logged = False
@@ -922,12 +1012,67 @@ async def resolution_execute_merge(
         except Exception:
             audit_logged = False
 
-        enriched = {**res, "transactionId": tx_id, "clusterId": cluster_id, "auditLogged": audit_logged}
+        enriched = {
+            **res,
+            "transactionId": tx_id,
+            "clusterId": cluster_id,
+            "auditLogged": audit_logged,
+            # Q-2: every live result carries the org identity + environment it actually wrote to, so
+            # the receipt can never imply a different (e.g. sandbox) target than the one used.
+            "orgId": active_org_id,
+            "orgEnvironment": getattr(active, "environment", None),
+            "isProduction": is_production_org(active),
+        }
         if prop:
             prop.status = ProposalStatus.EXECUTED
             prop.executed_at = res.get("executedAt")
             prop.execution_result = enriched
         return enriched
+    except StaleRecordError as se:
+        if prop:
+            prop.status = ProposalStatus.FAILED
+        _record_wizard_merge_failure(
+            tx_id, active_org_id, canonical_obj, master_id, victims, str(se),
+            int((time.time() - t0) * 1000), merged_ids=[], status="FAILED",
+        )
+        return JSONResponse(
+            status_code=409,
+            content={"error": str(se), "code": "STALE_RECORD", "staleRecordIds": se.stale_ids, "transactionId": tx_id},
+        )
+    except CascadeDeleteBlockedError as ce:
+        if prop:
+            prop.status = ProposalStatus.FAILED
+        _record_wizard_merge_failure(
+            tx_id, active_org_id, canonical_obj, master_id, victims, str(ce),
+            int((time.time() - t0) * 1000), merged_ids=[], status="FAILED",
+        )
+        return JSONResponse(status_code=409, content={**ce.to_dict(), "transactionId": tx_id})
+    except MergeExecutionError as mee:
+        # Prefer the incrementally confirmed IDs; fall back to what the client reported.
+        reported = list(mee.merged_so_far or [])
+        merged = list(dict.fromkeys([*merged_confirmed, *reported])) or reported
+        pending = list(mee.remaining_victims or [v for v in victims if v not in merged])
+        status = "PARTIAL" if merged else "FAILED"
+        if prop:
+            prop.status = ProposalStatus.PARTIAL if merged else ProposalStatus.FAILED
+        _record_wizard_merge_failure(
+            tx_id, active_org_id, canonical_obj, master_id, victims, str(mee),
+            int((time.time() - t0) * 1000), merged_ids=merged, status=status,
+            operation_type="LIVE_MERGE", remaining_ids=pending,
+        )
+        return JSONResponse(
+            status_code=409 if mee.code == "PARTIAL_MERGE" else (mee.status_code or 500),
+            content={
+                "error": str(mee),
+                "status": status,
+                "code": mee.code or ("PARTIAL_MERGE" if merged else "MERGE_FAILED"),
+                "mergedRecordIds": merged,
+                "remainingRecordIds": pending,
+                "roundsCompleted": mee.rounds_completed,
+                "masterValuesApplied": mee.master_values_applied,
+                "transactionId": tx_id,
+            },
+        )
     except PermissionError as pe:
         if prop:
             prop.status = ProposalStatus.FAILED
@@ -945,6 +1090,52 @@ async def resolution_execute_merge(
         return JSONResponse(status_code=500, content={"error": str(e), "transactionId": tx_id})
 
 
+def _merged_progress_recorder(
+    merged_confirmed: List[str],
+    org_id: Optional[str],
+    s_object_type: str,
+    master_id: str,
+    victims: List[str],
+):
+    """
+    B-3: durable per-round bookkeeping for multi-round SOAP merges. The merge client calls this
+    after EVERY round Salesforce confirmed, so a later round failure can be audited as PARTIAL
+    with only the records that were really merged, plus the remaining set for safe resume.
+    """
+
+    def _record(progress: Dict[str, Any]) -> None:
+        merged = [str(v) for v in (progress.get("mergedRecordIds") or []) if v]
+        if not merged:
+            return
+        merged_confirmed[:] = merged
+        remaining = [str(v) for v in (progress.get("remainingRecordIds") or []) if v]
+        if not remaining:
+            return
+        try:
+            persistent_audit_store.record_transaction({
+                "transactionId": f"TX-MERGE-PROGRESS-{secrets.token_hex(6).upper()}",
+                "orgId": org_id,
+                "sObjectType": s_object_type,
+                "masterRecordId": master_id,
+                "duplicateRecordIds": merged,
+                "status": "PARTIAL",
+                "source": "SALESFORCE_LIVE",
+                "isMock": False,
+                "operationType": "LIVE_MERGE_PROGRESS",
+                "errorMessage": (
+                    f"Merge in progress: round {progress.get('roundsCompleted')} of "
+                    f"{-(-len(victims) // SOAP_MAX_VICTIMS_PER_CALL) if victims else progress.get('roundsCompleted')} "
+                    f"committed | unmergedRecordIds={','.join(remaining)}"
+                ),
+                "durationMs": 0,
+                "fieldChanges": [],
+            })
+        except Exception:
+            pass
+
+    return _record
+
+
 def _record_wizard_merge_failure(
     tx_id: str,
     org_id: str,
@@ -953,19 +1144,36 @@ def _record_wizard_merge_failure(
     victims: List[str],
     error_message: str,
     duration_ms: int,
+    merged_ids: Optional[List[str]] = None,
+    status: str = "FAILED",
+    operation_type: str = "LIVE_MERGE",
+    remaining_ids: Optional[List[str]] = None,
 ) -> None:
+    """
+    Records the real outcome. Finding B-3: when some records were already merged, the audit row is
+    PARTIAL and only the actually merged IDs are stored; the unmerged IDs are kept in the error text.
+    """
+    merged = list(merged_ids or [])
+    # Prefer the merge client's own remaining set; fall back to the requested victims minus merged.
+    unmerged = list(dict.fromkeys(
+        [v for v in (remaining_ids or []) if v and v not in merged]
+        or [v for v in victims if v not in merged]
+    ))
+    # B-3: a partially merged cluster is PARTIAL even if the caller passed the default.
+    resolved_status = "PARTIAL" if merged else status
+    note = f"{error_message} | unmergedRecordIds={','.join(unmerged)}" if unmerged else error_message
     try:
         persistent_audit_store.record_transaction({
             "transactionId": tx_id,
             "orgId": org_id,
             "sObjectType": s_object_type,
             "masterRecordId": master_id,
-            "duplicateRecordIds": list(victims),
-            "status": "FAILED",
+            "duplicateRecordIds": merged if merged else list(victims),
+            "status": resolved_status,
             "source": "SALESFORCE_LIVE",
             "isMock": False,
-            "operationType": "LIVE_MERGE",
-            "errorMessage": error_message,
+            "operationType": operation_type,
+            "errorMessage": note,
             "durationMs": duration_ms,
             "fieldChanges": [],
         })
@@ -973,15 +1181,47 @@ def _record_wizard_merge_failure(
         pass
 
 
+def _server_issue_lookup(records: List[Dict[str, Any]], s_object_type: str, default_region: str) -> List[Dict[str, Any]]:
+    """Recomputes the authoritative Data Quality rule engine output for the requested records."""
+    return DataQualityEngine.audit_quality_issues(records, s_object_type, default_region)
+
+
+def _normalize_compare(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip().lower()
+
+
+def _find_server_issue(
+    issues: List[Dict[str, Any]],
+    record_id: str,
+    field_name: str,
+) -> Optional[Dict[str, Any]]:
+    for issue in issues:
+        if (
+            str(issue.get("recordId") or "") == record_id
+            and str(issue.get("fieldName") or "") == field_name
+        ):
+            return issue
+    return None
+
+
 @router.post("/api/resolution/apply-cleanup")
 async def resolution_apply_cleanup(
     request: Request,
-    s_object_type: Optional[str] = Query("Account", alias="sObjectType")
+    s_object_type: Optional[str] = Query("Account", alias="sObjectType"),
+    default_region: str = Query("US", alias="defaultRegion"),
 ):
     """
     Executes approved field cleanup updates against live Salesforce records.
-    Supports both the Chrome Extension array payload ([{recordId, fieldName, ...}])
-    and structured object payloads ({sObjectType, items, proposalId}).
+
+    Wave 1 hardening (Findings Q-3 / B-2):
+      * ``currentValue`` is MANDATORY on every item; arbitrary field/value payloads are rejected.
+      * The proposed value must equal the server-recomputed Data Quality rule output for the live
+        record (the extension can no longer invent a value to write).
+      * Records are re-read from Salesforce; any change since the scan (or a changed
+        SystemModstamp/LastModifiedDate) is rejected with HTTP 409 STALE_RECORD and nothing is written.
+      * Result payload always surfaces failed counts, Salesforce error text and stale rejections.
     """
     try:
         raw_body = await request.json()
@@ -997,6 +1237,7 @@ async def resolution_apply_cleanup(
         s_obj = raw_body.get("sObjectType") or s_object_type or "Account"
         items = raw_body.get("items") or []
         prop_id = raw_body.get("proposalId") or raw_body.get("transactionId")
+        default_region = str(raw_body.get("defaultRegion") or default_region or "US")
         is_array_payload = False
     else:
         return JSONResponse(status_code=400, content={"error": "Expected JSON array or object", "recordsModifiedCount": 0})
@@ -1038,7 +1279,6 @@ async def resolution_apply_cleanup(
                 content={"error": "APPROVAL_REQUIRED: Proposal must be approved before cleanup execution", "code": "APPROVAL_REQUIRED", "recordsModifiedCount": 0}
             )
     elif not is_array_payload and not dev_testing_manager.is_enabled():
-        # Structured payload without proposalId must have Developer Testing Mode or explicit item approval
         if not all(isinstance(it, dict) and it.get("approved") is True for it in items):
             return JSONResponse(
                 status_code=403,
@@ -1072,17 +1312,34 @@ async def resolution_apply_cleanup(
 
     grouped_updates: Dict[str, Dict[str, Dict[str, Any]]] = {}
     live_records_by_id: Dict[str, Optional[Dict[str, Any]]] = {}
-    stale_rejected_count = 0
+    stale_rejected: List[Dict[str, Any]] = []
     failed_items: List[Dict[str, Any]] = []
+    recomputed_issues_by_record: Dict[str, List[Dict[str, Any]]] = {}
 
     for it in approved_items:
         rid = str(it.get("recordId") or "").strip()
         field_name = str(it.get("fieldName") or "").strip()
         proposed_val = it.get("proposedValue") if "proposedValue" in it else it.get("suggestedValue")
-        expected_cur = it.get("currentValue") if "currentValue" in it else it.get("originalValue")
+        # Q-3: currentValue is mandatory - never trust an omitted baseline.
+        expected_cur = it.get("currentValue") if "currentValue" in it else None
 
-        if not rid or not field_name or proposed_val is None or str(proposed_val) == "POPULATE_REQUIRED":
-            failed_items.append({"recordId": rid, "fieldName": field_name, "error": "Invalid or non-actionable field cleanup payload"})
+        if not rid or not field_name:
+            failed_items.append({"recordId": rid, "fieldName": field_name, "error": "Missing recordId/fieldName"})
+            continue
+        if expected_cur is None:
+            failed_items.append({
+                "recordId": rid,
+                "fieldName": field_name,
+                "error": "MISSING_CURRENT_VALUE: currentValue is required for live cleanup",
+                "code": "MISSING_CURRENT_VALUE",
+            })
+            continue
+        if proposed_val is None or str(proposed_val) == "POPULATE_REQUIRED":
+            failed_items.append({
+                "recordId": rid,
+                "fieldName": field_name,
+                "error": "Invalid or non-actionable field cleanup payload",
+            })
             continue
 
         fmeta = lookup_field_meta(field_name, cleanup_meta_map)
@@ -1099,14 +1356,62 @@ async def resolution_apply_cleanup(
             continue
 
         actual_current = live_rec.get(field_name)
-        if expected_cur is not None and str(expected_cur).strip() != str(actual_current or "").strip():
-            stale_rejected_count += 1
+        if not SalesforceSoapMergeClient.records_match(expected_cur, actual_current):
+            stale_rejected.append({
+                "recordId": rid,
+                "fieldName": field_name,
+                "reason": "CURRENT_VALUE_CHANGED",
+                "expectedValue": expected_cur,
+                "actualValue": actual_current,
+            })
+            continue
+
+        # Server-side value recomputation: the rule engine output for the LIVE record is authoritative.
+        if rid not in recomputed_issues_by_record:
+            recomputed_issues_by_record[rid] = _server_issue_lookup([live_rec], canonical, default_region)
+        server_issue = _find_server_issue(recomputed_issues_by_record[rid], rid, field_name)
+        server_suggested = None if server_issue is None else server_issue.get("suggestedValue")
+        if (
+            server_issue is None
+            or server_issue.get("cleanupEligible") is not True
+            or server_suggested is None
+            or not SalesforceSoapMergeClient.records_match(server_suggested, proposed_val)
+        ):
+            failed_items.append({
+                "recordId": rid,
+                "fieldName": field_name,
+                "error": (
+                    "VALUE_NOT_SERVER_VERIFIED: the requested value is not the current rule-engine "
+                    f"output for this record (server suggests {server_suggested!r})"
+                ),
+                "code": "VALUE_NOT_SERVER_VERIFIED",
+                "serverSuggestedValue": server_suggested,
+            })
             continue
 
         grouped_updates.setdefault(rid, {})[field_name] = {
             "oldValue": actual_current,
-            "newValue": proposed_val
+            "newValue": server_suggested,
         }
+
+    if stale_rejected and not grouped_updates:
+        # Nothing was written: surface a hard 409 so the operator re-scans.
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": "STALE_RECORD: one or more records changed since the scan; no cleanups were applied.",
+                "code": "STALE_RECORD",
+                "status": "STALE_REJECTED",
+                "orgId": active.org_id,
+                "sObjectType": canonical,
+                "recordsModifiedCount": 0,
+                "fieldUpdatesCount": 0,
+                "staleRejectedCount": len(stale_rejected),
+                "staleRejectedItems": stale_rejected,
+                "failedCount": len(failed_items),
+                "failedItems": failed_items,
+            },
+        )
 
     # 4. Execute live Salesforce REST PATCH per validated record
     t0 = time.time()
@@ -1115,10 +1420,33 @@ async def resolution_apply_cleanup(
     applied_updates_count = 0
     all_field_changes: List[Dict[str, Any]] = []
 
+    # Wave 2 / F-4: cleanup updates are batched through sObject Collections (<=200 per call) with
+    # Describe metadata resolved once for the batch, instead of one REST PATCH per record.
+    bulk_payload = [
+        {"Id": rid, "fields": {fn: info["newValue"] for fn, info in field_map.items()}}
+        for rid, field_map in grouped_updates.items()
+    ]
+    bulk_response: Dict[str, Any] = {}
+    bulk_failures: Dict[str, str] = {}
+    try:
+        if bulk_payload:
+            bulk_response = await salesforce_record_service.update_records_bulk(
+                canonical, bulk_payload, max_per_call=200
+            )
+        for entry in bulk_response.get("results", []):
+            if not entry.get("success"):
+                bulk_failures[entry.get("Id")] = str(entry.get("errors") or "Salesforce rejected the update")
+    except Exception as exc:
+        # Whole-batch failure (guard pause, auth, transport): report every record as failed, never
+        # pretend anything was written.
+        for item in bulk_payload:
+            bulk_failures[item["Id"]] = str(exc)
+
     for rid, field_map in grouped_updates.items():
         patch_payload = {fn: info["newValue"] for fn, info in field_map.items()}
         try:
-            await salesforce_record_service.update_record(canonical, rid, patch_payload)
+            if rid in bulk_failures:
+                raise RuntimeError(bulk_failures[rid])
             modified_record_ids.append(rid)
             for fn, info in field_map.items():
                 if fn not in modified_fields:
@@ -1132,12 +1460,18 @@ async def resolution_apply_cleanup(
                     "isOverride": False
                 })
         except Exception as exc:
-            failed_items.append({"recordId": rid, "fields": list(patch_payload.keys()), "error": str(exc)})
+            failed_items.append({
+                "recordId": rid,
+                "fields": list(patch_payload.keys()),
+                "error": str(exc),
+                "salesforceError": str(exc),
+            })
 
     duration_ms = int((time.time() - t0) * 1000)
     operation_id = f"OP-CLEANUP-{hashlib.sha256(f'{active.org_id}_{canonical}_{time.time()}'.encode()).hexdigest()[:12]}"
+    stale_rejected_count = len(stale_rejected)
 
-    if modified_record_ids and failed_items:
+    if modified_record_ids and (failed_items or stale_rejected):
         overall_status = "PARTIALLY_COMPLETED"
     elif modified_record_ids:
         overall_status = "SUCCESS"
@@ -1147,7 +1481,7 @@ async def resolution_apply_cleanup(
         overall_status = "FAILED"
 
     audit_logged = False
-    if modified_record_ids or failed_items:
+    if modified_record_ids or failed_items or stale_rejected:
         try:
             persistent_audit_store.record_transaction({
                 "transactionId": operation_id,
@@ -1172,22 +1506,32 @@ async def resolution_apply_cleanup(
         prop.executed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     http_code = 200 if (modified_record_ids or stale_rejected_count > 0) else 422
+    failed_error_messages = list(dict.fromkeys(
+        str(f.get("salesforceError") or f.get("error") or "") for f in failed_items if f.get("error") or f.get("salesforceError")
+    ))[:10]
     return JSONResponse(
         status_code=http_code,
         content={
             "status": overall_status,
             "operationId": operation_id,
             "orgId": active.org_id,
+            "orgEnvironment": active.environment,
+            "isProduction": is_production_org(active),
             "sObjectType": canonical,
             "recordsModifiedCount": len(modified_record_ids),
             "modifiedRecordIds": modified_record_ids,
             "fieldUpdatesCount": applied_updates_count,
             "staleRejectedCount": stale_rejected_count,
+            "staleRejectedItems": stale_rejected,
             "failedCount": len(failed_items),
             "failedItems": failed_items,
+            "salesforceErrors": failed_error_messages,
             "fieldsModified": modified_fields,
             "auditLogged": audit_logged,
             "durationMs": duration_ms,
-            "message": f"Applied {applied_updates_count} live field update(s) across {len(modified_record_ids)} record(s)"
+            "message": (
+                f"Applied {applied_updates_count} live field update(s) across {len(modified_record_ids)} record(s). "
+                f"{stale_rejected_count} record(s) rejected as stale, {len(failed_items)} item(s) failed."
+            )
         }
     )

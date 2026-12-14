@@ -189,10 +189,74 @@ async def audit_reversal_preflight(payload: Optional[ReversalPayload] = Body(Non
     }
 
 
+AUDIT_RETENTION_FLOOR_DAYS = 7
+
+
+async def _snapshot_before_audit_cleanup(org_id: str, days: int) -> dict:
+    """
+    Finding B-7: audit cleanup is itself destructive, so it snapshots the rows it is about to
+    destroy (exactly like a merge does) before the DELETE runs.
+    """
+    from app.recovery.snapshot_service import snapshot_service
+
+    try:
+        rows = persistent_audit_store.list_transactions(page=1, page_size=5000, org_id=org_id)
+        if isinstance(rows, dict):
+            rows = rows.get("items") or rows.get("transactions") or []
+        records = [dict(r) for r in (rows or []) if isinstance(r, dict)]
+        if not records:
+            return {"snapshotId": None, "recordCount": 0, "skipped": "no_audit_rows"}
+        snap = snapshot_service.create_snapshot(
+            org_id=org_id,
+            s_object_type="AuditLog",
+            name=f"Audit Log Pre-Cleanup Snapshot (retention {days}d)",
+            records=records,
+        )
+        return {"snapshotId": snap.get("snapshotId"), "recordCount": snap.get("recordCount", len(records))}
+    except Exception as exc:  # noqa: BLE001 - a failed snapshot must abort the purge
+        return {"error": str(exc)}
+
+
 @router.post("/purge")
 async def purge_audit_logs(payload: Optional[PurgePayload] = Body(None)):
     org_id = _require_active_org_id()
     if not org_id:
         return _not_connected_response()
     days = payload.retentionDays if payload else 30
-    return persistent_audit_store.purge_audit(days, org_id=org_id)
+    try:
+        days = int(days)
+    except (TypeError, ValueError):
+        return JSONResponse(
+            status_code=422,
+            content={"error": "retentionDays must be an integer number of days", "code": "INVALID_RETENTION"},
+        )
+    # Finding B-7: hard retention floor. Audit evidence must survive at least a week so a mistaken
+    # or malicious purge can never erase the record of a merge inside the same review cycle.
+    if days < AUDIT_RETENTION_FLOOR_DAYS:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": (
+                    f"retentionDays must be at least {AUDIT_RETENTION_FLOOR_DAYS}. "
+                    f"Received {days}."
+                ),
+                "code": "RETENTION_BELOW_FLOOR",
+                "minimumRetentionDays": AUDIT_RETENTION_FLOOR_DAYS,
+            },
+        )
+
+    snapshot_info = await _snapshot_before_audit_cleanup(org_id, days)
+    if snapshot_info.get("error"):
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": f"Aborting audit purge: pre-cleanup snapshot failed ({snapshot_info['error']})",
+                "code": "SNAPSHOT_FAILED",
+            },
+        )
+
+    result = persistent_audit_store.purge_audit(days, org_id=org_id)
+    result["retentionDays"] = days
+    result["preCleanupSnapshotId"] = snapshot_info.get("snapshotId")
+    result["preCleanupSnapshotRecordCount"] = snapshot_info.get("recordCount", 0)
+    return result

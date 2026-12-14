@@ -38,6 +38,10 @@ def init_db():
             ("field_changes_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
             ("verification_status", "TEXT NOT NULL DEFAULT 'NOT_VERIFIED'"),
+            # Wave 2 / B-4: bulk items persist their match classification + hard conflicts so a
+            # restart can never promote a review-required cluster to executable.
+            ("match_label", "TEXT NOT NULL DEFAULT 'review_required'"),
+            ("hard_conflicts_json", "TEXT NOT NULL DEFAULT '[]'"),
         ],
     }
     try:

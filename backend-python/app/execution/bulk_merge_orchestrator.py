@@ -44,6 +44,10 @@ class MergePolicy:
         # Explicit bulk job approval is mandatory regardless of policy preset.
         self.skip_review_required = False
         self.batch_review_mode = batch_review_mode
+        # Finding B-4: a score alone is never sufficient. Only clusters the matcher labelled
+        # "confirmed" (zero hard conflicts) may enter a bulk job — regardless of policy preset.
+        self.required_match_label = "confirmed"
+        self.allow_hard_conflicts = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -55,7 +59,32 @@ class MergePolicy:
             "skipReviewRequired": False,
             "approvalRequired": True,
             "batchReviewMode": self.batch_review_mode,
+            "requiredMatchLabel": self.required_match_label,
+            "allowReviewRequiredClusters": False,
         }
+
+
+MATCH_LABEL_CONFIRMED = "confirmed"
+MATCH_LABEL_REVIEW_REQUIRED = "review_required"
+
+
+def _resolve_cluster_match_label(cluster: Dict[str, Any]) -> str:
+    """
+    Finding B-4: derives the persisted label for a cluster coming from either the full-scan engine
+    (``matchLabel``/``matchClassification``) or the legacy quick-scan path (which never emits one).
+
+    Fails CLOSED: a cluster with no explicit label is treated as review_required unless its
+    classification is exactly CONFIRMED_DUPLICATE and it carries no conflicting fields.
+    """
+    explicit = str(cluster.get("matchLabel") or "").strip().lower()
+    if explicit in (MATCH_LABEL_CONFIRMED, MATCH_LABEL_REVIEW_REQUIRED):
+        return explicit
+    if cluster.get("conflictingFields") or cluster.get("hardConflictReasons") or cluster.get("hardConflicts"):
+        return MATCH_LABEL_REVIEW_REQUIRED
+    classification = str(cluster.get("matchClassification") or "").strip().upper()
+    if classification == "CONFIRMED_DUPLICATE":
+        return MATCH_LABEL_CONFIRMED
+    return MATCH_LABEL_REVIEW_REQUIRED
 
 
 AVAILABLE_POLICIES = {
@@ -96,6 +125,8 @@ class BulkMergeItem:
         confidence_score: int,
         surviving_fields: Dict[str, Any],
         field_changes: Optional[List[Dict[str, Any]]] = None,
+        match_label: str = "review_required",
+        hard_conflicts: Optional[List[str]] = None,
     ):
         self.item_id = item_id
         self.cluster_id = cluster_id
@@ -105,6 +136,9 @@ class BulkMergeItem:
         self.confidence_score = confidence_score
         self.surviving_fields = surviving_fields
         self.field_changes = field_changes or []
+        # Finding B-4: the match *label* (not just the score) decides bulk eligibility.
+        self.match_label = str(match_label or "review_required")
+        self.hard_conflicts = list(hard_conflicts or [])
         self.status = "PENDING"  # PENDING, VALIDATING, RUNNING, RETRYING, SUCCESS, PARTIAL, UNCERTAIN, FAILED, SKIPPED
         self.retry_count = 0
         self.verification_status = "NOT_VERIFIED"
@@ -121,6 +155,8 @@ class BulkMergeItem:
             "victimRecordIds": self.victim_record_ids,
             "mergedVictimIds": self.merged_victim_ids,
             "confidenceScore": self.confidence_score,
+            "matchLabel": self.match_label,
+            "hardConflicts": self.hard_conflicts,
             "status": self.status,
             "retryCount": self.retry_count,
             "verificationStatus": self.verification_status,
@@ -275,6 +311,10 @@ class BulkMergeOrchestrator:
                     confidence_score=it["confidenceScore"],
                     surviving_fields=it.get("survivingFields") or {},
                     field_changes=it.get("fieldChanges") or [],
+                    # Fail closed on restore: a job persisted before Wave 2 has no label, and must
+                    # therefore come back as review_required rather than executable.
+                    match_label=it.get("matchLabel") or "review_required",
+                    hard_conflicts=it.get("hardConflicts") or [],
                 )
                 item.merged_victim_ids = it.get("mergedVictimIds") or []
                 item.status = it.get("status", "PENDING")
@@ -366,6 +406,14 @@ class BulkMergeOrchestrator:
             if len(records) < 2:
                 continue
 
+            # Finding B-4: reject "review_required" clusters even when the score is 100. A bulk
+            # merge is unattended per-cluster, so a human must never be bypassed for a pair the
+            # matcher only flagged for review.
+            cluster_label = _resolve_cluster_match_label(c)
+            cluster_hard = list(c.get("hardConflicts") or c.get("hardConflictReasons") or [])
+            if cluster_label != policy.required_match_label or cluster_hard:
+                continue
+
             master_id = c.get("suggestedMasterId")
             if not master_id:
                 master_id, _ = FieldSurvivorshipEngine.select_suggested_master(
@@ -393,6 +441,8 @@ class BulkMergeOrchestrator:
                 confidence_score=conf,
                 surviving_fields=surv_plan["survivingFields"],
                 field_changes=surv_plan["fieldChanges"],
+                match_label=cluster_label,
+                hard_conflicts=cluster_hard,
             )
             items.append(item)
 
@@ -643,6 +693,18 @@ class BulkMergeOrchestrator:
                 item.error_message = (
                     f"Skipped: Confidence score ({item.confidence_score}%) below policy threshold "
                     f"({job.policy.min_confidence_score}%)"
+                )
+                return
+
+            # 1b. Finding B-4: the match label is a hard gate, independent of the score.
+            if item.match_label != job.policy.required_match_label or item.hard_conflicts:
+                item.status = "SKIPPED"
+                item.verification_status = "SKIPPED_REVIEW_REQUIRED"
+                item.error_message = (
+                    "Skipped: cluster is not a confirmed duplicate "
+                    f"(matchLabel={item.match_label}"
+                    + (f", hard conflicts: {', '.join(item.hard_conflicts)}" if item.hard_conflicts else "")
+                    + "). Bulk merge never processes review-required clusters."
                 )
                 return
 

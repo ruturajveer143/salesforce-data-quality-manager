@@ -137,8 +137,20 @@ def test_survivorship_excludes_read_only_calculated_and_system_fields():
         },
     ]
 
-    # Business fields on custom object still match accurately!
+    # Wave 2 (D-2): Milestone_Code__c is an autoNumber identifier and the two records carry
+    # different values (PM-001 vs PM-002), so they can never be the same record. The pair must
+    # NOT cluster as a confirmed duplicate even though every business field agrees.
     clusters = DuplicateClusteringEngine.cluster_records(records, "Project_Milestone__c", describe_meta=describe_pm)
+    assert clusters == []
+
+    # Business fields on a custom object still match accurately when the identifiers agree.
+    same_identifier_records = [
+        {**records[0], "Milestone_Code__c": "PM-001"},
+        {**records[1], "Milestone_Code__c": "PM-001"},
+    ]
+    clusters = DuplicateClusteringEngine.cluster_records(
+        same_identifier_records, "Project_Milestone__c", describe_meta=describe_pm
+    )
     assert len(clusters) == 1
     assert clusters[0]["confidenceScore"] >= 85
 
@@ -304,6 +316,11 @@ async def test_custom_object_consolidation_reparents_children_and_filters_readon
     async def fake_delete(self, url, headers=None):
         delete_calls.append(url)
         return httpx.Response(204)
+
+    # Wave 2 (D-2): custom consolidation now requires an operator-configured matching field set.
+    from app.matching.matching_config import set_custom_object_matching_fields
+
+    set_custom_object_matching_fields({"Project_Milestone__c": ["Name", "Contact_Email__c"]})
 
     try:
         salesforce_record_service.describe_cache["00D_SANDBOX_CUST:Project_Milestone__c"] = describe_pm

@@ -4,9 +4,15 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from app.database.audit_store import persistent_audit_store
+from app.database.proposal_store import persistent_proposal_store
 from app.execution.dev_testing import dev_testing_manager
 from app.matching.survivorship import FieldSurvivorshipEngine
-from app.salesforce.soap_merge import salesforce_soap_merge_client
+from app.salesforce.soap_merge import (
+    CascadeDeleteBlockedError,
+    MergeExecutionError,
+    StaleRecordError,
+    salesforce_soap_merge_client,
+)
 from app.salesforce.token_storage import oauth_token_storage
 
 
@@ -16,6 +22,7 @@ class ProposalStatus:
     REJECTED = "REJECTED"
     EXECUTING = "EXECUTING"
     EXECUTED = "EXECUTED"
+    PARTIAL = "PARTIAL"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
 
@@ -55,7 +62,17 @@ class ExecutionProposal:
         self.user_overrides: Dict[str, Any] = {}
         self.surviving_fields = surviving_fields or {}
         self.field_changes = field_changes or []
+        # Scan-time snapshot of the records this proposal would merge, used for the
+        # optimistic-concurrency (stale record) gate at execution time.
+        self.expected_original_values: Dict[str, Any] = {}
+        # Values shown in the merge preview; execution must reuse them, never re-derive silently.
+        self.preview_values: Dict[str, Any] = {}
         self.execution_result: Optional[Dict[str, Any]] = None
+        self.requires_production_confirmation: bool = False
+        # Finding B-4: the matcher's classification travels with the proposal so the approval gate
+        # can distinguish a confirmed duplicate from a review-required one.
+        self.match_label: str = "review_required"
+        self.hard_conflicts: List[str] = []
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -78,17 +95,88 @@ class ExecutionProposal:
             "userOverrides": self.user_overrides,
             "survivingFields": self.surviving_fields,
             "fieldChanges": self.field_changes,
-            "executionResult": self.execution_result
+            "executionResult": self.execution_result,
+            "requiresProductionConfirmation": bool(self.requires_production_confirmation),
+            "matchLabel": self.match_label,
+            "hardConflicts": self.hard_conflicts,
         }
 
 
 class ApprovalGatedExecutionEngine:
-    def __init__(self, soap_merge_client=None, dev_testing=None, audit_store=None, token_storage=None):
+    def __init__(self, soap_merge_client=None, dev_testing=None, audit_store=None, token_storage=None,
+                 proposal_store=None):
         self.soap_merge_client = soap_merge_client or salesforce_soap_merge_client
         self.dev_testing = dev_testing or dev_testing_manager
         self.audit_store = audit_store or persistent_audit_store
         self.token_storage = token_storage or oauth_token_storage
+        # Finding B-5: approvals are persisted; a restart must not clear a pending/approved gate.
+        self.proposal_store = proposal_store if proposal_store is not None else persistent_proposal_store
         self.proposals: Dict[str, ExecutionProposal] = {}
+        self._rehydrated = False
+
+    # -- durability ---------------------------------------------------------------------
+    def _persist(self, proposal: ExecutionProposal) -> None:
+        store = getattr(self, "proposal_store", None)
+        if store is None:
+            return
+        try:
+            store.save(proposal)
+        except Exception as exc:  # noqa: BLE001 - never leave an unpersisted approval on record
+            raise RuntimeError(
+                f"PROPOSAL_PERSISTENCE_FAILED: could not persist proposal {proposal.proposal_id} ({exc})"
+            ) from exc
+
+    def rehydrate(self) -> int:
+        """Replays persisted proposals into memory. Idempotent; called lazily on first read."""
+        if self._rehydrated:
+            return len(self.proposals)
+        self._rehydrated = True
+        store = getattr(self, "proposal_store", None)
+        if store is None:
+            return 0
+        try:
+            rows = store.load_all()
+        except Exception:
+            return 0
+        for row in rows:
+            pid = row.get("proposalId")
+            if not pid or pid in self.proposals:
+                continue
+            prop = ExecutionProposal(
+                proposal_id=pid,
+                s_object_type=row.get("sObjectType") or "",
+                proposal_type=row.get("type") or "MERGE",
+                cluster_id=row.get("clusterId"),
+                master_record_id=row.get("masterRecordId"),
+                secondary_record_ids=row.get("secondaryRecordIds") or [],
+                confidence_score=int(row.get("confidenceScore") or 0),
+                risk_level=row.get("riskLevel") or "MEDIUM",
+                surviving_fields=row.get("survivingFields") or {},
+                field_changes=row.get("fieldChanges") or [],
+                org_id=row.get("orgId"),
+                scan_id=row.get("scanId"),
+            )
+            prop.status = row.get("status") or ProposalStatus.PENDING_REVIEW
+            prop.proposed_at = row.get("proposedAt") or prop.proposed_at
+            prop.approved_at = row.get("approvedAt")
+            prop.approved_by = row.get("approvedBy")
+            prop.executed_at = row.get("executedAt")
+            prop.user_notes = row.get("userNotes")
+            prop.user_overrides = row.get("userOverrides") or {}
+            prop.expected_original_values = row.get("expectedOriginalValues") or {}
+            prop.preview_values = row.get("previewValues") or {}
+            prop.execution_result = row.get("executionResult")
+            prop.requires_production_confirmation = bool(
+                row.get("requiresProductionConfirmation")
+            )
+            prop.match_label = row.get("matchLabel") or "review_required"
+            prop.hard_conflicts = list(row.get("hardConflicts") or [])
+            # Never trust a persisted EXECUTING state: the process died mid-flight, so the
+            # outcome is unknown and must be re-verified rather than resumed.
+            if prop.status == ProposalStatus.EXECUTING:
+                prop.status = ProposalStatus.PENDING_REVIEW
+            self.proposals[pid] = prop
+        return len(self.proposals)
 
     def _active_org_id(self) -> Optional[str]:
         active = self.token_storage.get_active_authorization()
@@ -96,6 +184,7 @@ class ApprovalGatedExecutionEngine:
 
     def _org_scoped_proposals(self, org_id: Optional[str] = None) -> List[ExecutionProposal]:
         """Fails closed when no active Salesforce org is connected."""
+        self.rehydrate()
         target_org = org_id if org_id is not None else self._active_org_id()
         if not target_org:
             return []
@@ -106,6 +195,15 @@ class ApprovalGatedExecutionEngine:
 
     def is_developer_testing_mode(self) -> bool:
         return self.dev_testing.is_enabled()
+
+    @staticmethod
+    def is_production_org(authorization: Any) -> bool:
+        """Fails closed: unknown environment is treated as Production (sandbox/developer are exempt)."""
+        env = str(getattr(authorization, "environment", "") or "").strip().upper()
+        return env not in ("SANDBOX", "DEVELOPER")
+
+    def requires_typed_production_confirmation(self, authorization: Any) -> bool:
+        return self.is_production_org(authorization)
 
     def get_summary(self, source: Optional[str] = None, org_id: Optional[str] = None) -> Dict[str, int]:
         scoped = self._org_scoped_proposals(org_id)
@@ -148,6 +246,7 @@ class ApprovalGatedExecutionEngine:
         return [p.to_dict() for p in filtered[start:end]]
 
     def get_proposal(self, proposal_id: str, enforce_active_org: bool = True) -> Optional[ExecutionProposal]:
+        self.rehydrate()
         prop = self.proposals.get(proposal_id)
         if not prop:
             return None
@@ -203,9 +302,25 @@ class ApprovalGatedExecutionEngine:
                 surviving_fields=plan["survivingFields"],
                 field_changes=plan["fieldChanges"]
             )
+            # B-4: reuse the scan-time label when present; fail closed to review_required.
+            label = str(c.get("matchLabel") or "").strip().lower()
+            if label not in ("confirmed", "review_required"):
+                label = (
+                    "confirmed"
+                    if str(c.get("matchClassification") or "").upper() == "CONFIRMED_DUPLICATE"
+                    and not (c.get("conflictingFields") or c.get("hardConflictReasons"))
+                    else "review_required"
+                )
+            prop.match_label = label
+            prop.hard_conflicts = list(
+                c.get("hardConflicts") or c.get("hardConflictReasons") or []
+            )
             self.proposals[prop_id] = prop
             generated.append(prop)
 
+        for prop in generated:
+            if self.proposals.get(prop.proposal_id) is prop:
+                self._persist(prop)
         return generated
 
     def approve_proposal(
@@ -224,6 +339,7 @@ class ApprovalGatedExecutionEngine:
         if approved_by:
             prop.approved_by = approved_by
         prop.user_notes = notes
+        self._persist(prop)
         return prop
 
     def reject_proposal(self, proposal_id: str, reason: Optional[str] = None) -> ExecutionProposal:
@@ -232,6 +348,7 @@ class ApprovalGatedExecutionEngine:
             raise KeyError(f"Proposal {proposal_id} not found")
         prop.status = ProposalStatus.REJECTED
         prop.user_notes = reason
+        self._persist(prop)
         return prop
 
     def preflight_proposal(self, proposal_id: str) -> Dict[str, Any]:
@@ -266,7 +383,8 @@ class ApprovalGatedExecutionEngine:
     async def execute_proposal(
         self,
         proposal_id: str,
-        user_confirmed: bool = False
+        user_confirmed: bool = False,
+        typed_production_confirmation: Optional[str] = None,
     ) -> Dict[str, Any]:
         if user_confirmed is not True:
             raise PermissionError("APPROVAL_REQUIRED: Explicit user confirmation (userConfirmed=true) is required before execution")
@@ -276,6 +394,10 @@ class ApprovalGatedExecutionEngine:
             raise PermissionError("NOT_CONNECTED: Salesforce organization is not connected")
         if active.is_mock:
             raise PermissionError("MOCK_ORG_FORBIDDEN: Proposal execution is forbidden on mock org fixtures")
+        if self.requires_typed_production_confirmation(active) and typed_production_confirmation != "CONFIRM":
+            raise PermissionError(
+                "PRODUCTION_CONFIRMATION_REQUIRED: the connected org is Production. Type CONFIRM to authorize this live merge."
+            )
 
         raw_prop = self.proposals.get(proposal_id)
         if not raw_prop:
@@ -304,10 +426,27 @@ class ApprovalGatedExecutionEngine:
 
         if not (prop.cluster_id and str(prop.cluster_id).strip()):
             raise ValueError("CLUSTER_ID_REQUIRED: Proposal is missing an explicit clusterId")
+        # Finding B-4: a human approval cannot promote a review-required pair to an unattended
+        # merge. The proposal must carry the matcher's "confirmed" label and no hard conflicts.
+        if getattr(prop, "match_label", "review_required") != "confirmed" or getattr(
+            prop, "hard_conflicts", None
+        ):
+            raise PermissionError(
+                "REVIEW_REQUIRED_NOT_MERGEABLE: this proposal is not a confirmed duplicate "
+                f"(matchLabel={getattr(prop, 'match_label', 'review_required')}"
+                + (
+                    f", hard conflicts: {', '.join(prop.hard_conflicts)}"
+                    if getattr(prop, "hard_conflicts", None)
+                    else ""
+                )
+                + "). Resolve it manually from the review queue."
+            )
         if not prop.master_record_id or not prop.secondary_record_ids or prop.master_record_id in prop.secondary_record_ids:
             raise ValueError("INVALID_MERGE_REQUEST: Proposal must specify a masterRecordId and distinct secondaryRecordIds")
 
         prop.status = ProposalStatus.EXECUTING
+        # Persist the in-flight marker so a crash mid-merge is detectable on restart.
+        self._persist(prop)
         tx_id = f"TX-PROP-{secrets.token_hex(6).upper()}"
         org_id = active.org_id
         t0 = time.time()
@@ -317,7 +456,11 @@ class ApprovalGatedExecutionEngine:
                 s_object_type=prop.s_object_type,
                 master_record_id=prop.master_record_id,
                 secondary_record_ids=prop.secondary_record_ids,
-                surviving_fields=prop.surviving_fields
+                surviving_fields=prop.surviving_fields,
+                expected_original_values=prop.expected_original_values or None,
+                master_preview_values=(
+                    (prop.preview_values or {}).get(prop.master_record_id) or None
+                ),
             )
             duration_ms = int(res.get("durationMs") or ((time.time() - t0) * 1000))
             prop.status = ProposalStatus.EXECUTED
@@ -342,11 +485,48 @@ class ApprovalGatedExecutionEngine:
                 audit_logged = False
             enriched = {**res, "transactionId": tx_id, "auditLogged": audit_logged}
             prop.execution_result = enriched
+            self._persist(prop)
             return enriched
+        except (StaleRecordError, CascadeDeleteBlockedError, MergeExecutionError) as e:
+            # B-3: never report a multi-round merge as a plain FAILED once records were merged.
+            duration_ms = int((time.time() - t0) * 1000)
+            merged = list(getattr(e, "merged_so_far", []) or [])
+            pending = list(getattr(e, "remaining_victims", []) or [])
+            status = "PARTIAL" if merged else "FAILED"
+            prop.status = ProposalStatus.PARTIAL if merged else ProposalStatus.FAILED
+            prop.execution_result = {
+                "error": str(e),
+                "status": status,
+                "mergedRecordIds": merged,
+                "remainingRecordIds": pending,
+                "transactionId": tx_id,
+            }
+            self._persist(prop)
+            try:
+                self.audit_store.record_transaction({
+                    "transactionId": tx_id,
+                    "orgId": org_id,
+                    "sObjectType": prop.s_object_type,
+                    "masterRecordId": prop.master_record_id or "",
+                    "duplicateRecordIds": merged if merged else list(prop.secondary_record_ids or []),
+                    "status": status,
+                    "source": "SALESFORCE_LIVE",
+                    "isMock": bool(active and active.is_mock),
+                    "operationType": "PROPOSAL_MERGE",
+                    "errorMessage": (
+                        f"{e} | unmergedRecordIds={','.join(pending)}" if merged and pending else str(e)
+                    ),
+                    "durationMs": duration_ms,
+                    "fieldChanges": [],
+                })
+            except Exception:
+                pass
+            raise
         except Exception as e:
             duration_ms = int((time.time() - t0) * 1000)
             prop.status = ProposalStatus.FAILED
             prop.execution_result = {"error": str(e), "transactionId": tx_id}
+            self._persist(prop)
             try:
                 self.audit_store.record_transaction({
                     "transactionId": tx_id,

@@ -180,7 +180,18 @@ class SalesforceApiLimitGuard:
         limits_probe_cooldown_seconds: float = 120.0,
         max_transient_retries: int = 3,
         max_concurrent_large_scans_per_org: int = 1,
+        proactive_pause_pct: Optional[float] = None,
     ):
+        # Wave 2 / F-4: configurable proactive pause threshold (default 80% of daily API usage).
+        import os as _os
+
+        if proactive_pause_pct is None:
+            raw = _os.environ.get("DQM_API_PROACTIVE_PAUSE_PCT")
+            try:
+                proactive_pause_pct = float(raw) if raw not in (None, "") else 80.0
+            except (TypeError, ValueError):
+                proactive_pause_pct = 80.0
+        self.proactive_pause_pct = min(100.0, max(1.0, float(proactive_pause_pct)))
         self.base_interval_ms = max(0.0, float(base_interval_ms))
         self.max_interval_ms = max(self.base_interval_ms, float(max_interval_ms))
         self.limits_probe_cooldown_seconds = float(limits_probe_cooldown_seconds)
@@ -241,6 +252,41 @@ class SalesforceApiLimitGuard:
 
     def get_usage_snapshot(self, org_id: Optional[str]) -> Dict[str, Any]:
         return self._get_state(org_id).to_dict()
+
+    def ensure_write_allowed(self, org_id: Optional[str], operation: str = "WRITE") -> None:
+        """
+        Wave 2 / F-4: every mutation (REST PATCH, sObject Collections, SOAP merge, reparent, delete)
+        must pass through the same guard as scans.
+
+        Raises SalesforceLimitExceededError when the org is in cooldown or when the proactive usage
+        threshold is reached, so a destructive write is never the request that exhausts the org.
+        """
+        st = self._get_state(org_id)
+        now = time.time()
+        if st.paused_until > now:
+            wait_secs = round(st.paused_until - now, 1)
+            raise SalesforceLimitExceededError(
+                st.paused_reason or f"Salesforce API limit cooldown active ({wait_secs}s remaining).",
+                retry_after_seconds=wait_secs,
+            )
+        pct = st.org_usage_pct
+        if pct is not None and pct >= self.proactive_pause_pct:
+            raise SalesforceLimitExceededError(
+                f"Proactive API pause: org daily API usage is {pct:.1f}% "
+                f"(threshold {self.proactive_pause_pct:.0f}%). {operation} blocked until usage drops.",
+                retry_after_seconds=300.0,
+                code="PROACTIVE_API_PAUSE",
+            )
+
+    def proactive_state(self, org_id: Optional[str]) -> Dict[str, Any]:
+        st = self._get_state(org_id)
+        pct = st.org_usage_pct
+        return {
+            "thresholdPct": self.proactive_pause_pct,
+            "usagePct": pct,
+            "writeBlocked": bool(pct is not None and pct >= self.proactive_pause_pct),
+            "pausedUntil": st.paused_until or None,
+        }
 
     def record_headers(self, org_id: Optional[str], headers: Any, is_scan: bool = False) -> None:
         st = self._get_state(org_id)

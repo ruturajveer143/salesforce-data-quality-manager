@@ -60,6 +60,7 @@ def init_scan_worker(
     default_region: str,
     match_weights: Dict[str, int],
     index_partitions: int,
+    enforce_explicit_country_code: bool = False,
 ) -> None:
     """Initializes worker-local DPAPI-unsealed crypto, compiled schema plan, and matching config."""
     root_dir = Path(root_dir_str)
@@ -86,6 +87,7 @@ def init_scan_worker(
         "plan": plan,
         "meta_map": meta_map,
         "default_region": default_region or "US",
+        "enforce_explicit_country_code": bool(enforce_explicit_country_code),
         "match_weights": dict(match_weights),
         "index_partitions": int(index_partitions),
     })
@@ -176,6 +178,7 @@ def worker_index_chunk(
         s_object_type=ctx["s_object_type"],
         default_region=ctx["default_region"],
         preview_cap=max(0, int(preview_cap)),
+        enforce_explicit_country_code=ctx.get("enforce_explicit_country_code", False),
     )
 
     return {
@@ -402,6 +405,23 @@ def worker_match_stripe(
     return st_id, evaluated_pairs, pos_edges
 
 
+MATCH_LABEL_CONFIRMED = "confirmed"
+MATCH_LABEL_REVIEW_REQUIRED = "review_required"
+
+
+def _cluster_match_label(classification: str, conflicting_fields: Optional[List[str]] = None) -> str:
+    """
+    Finding B-4: the persisted cluster label is the ONLY thing bulk-merge policies may trust.
+    Anything that is not a clean CONFIRMED_DUPLICATE (or that carries conflicting fields) is
+    'review_required' and therefore never eligible for unattended bulk merge.
+    """
+    if conflicting_fields:
+        return MATCH_LABEL_REVIEW_REQUIRED
+    if str(classification or "").upper() == "CONFIRMED_DUPLICATE":
+        return MATCH_LABEL_CONFIRMED
+    return MATCH_LABEL_REVIEW_REQUIRED
+
+
 def worker_build_cluster_batch(
     batch_id: int,
     clique_jobs: List[Tuple[int, int, str, List[Dict[str, Any]]]],
@@ -480,6 +500,7 @@ def worker_build_cluster_batch(
             "clusterId": cluster_id,
             "confidenceScore": group_conf,
             "matchClassification": cluster_cls,
+            "matchLabel": _cluster_match_label(cluster_cls, conflicting_fields),
             "matchingSignals": matching_signals,
             "responsibleFields": responsible_fields,
             "conflictingFields": conflicting_fields,

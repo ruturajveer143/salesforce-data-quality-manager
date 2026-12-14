@@ -367,7 +367,20 @@ class SalesforceOAuthService:
                         auth.set_session_tokens(new_access, 7200)
                         auth.token_status = "VALID"
                         auth.last_oauth_error = None
-                        self.token_storage.persist_all_orgs_to_disk()
+                        # Wave 2 / F-5: a rotated refresh token invalidates the old one immediately,
+                        # so it is persisted durably (atomic temp-file + os.replace) BEFORE returning.
+                        rotated = data.get("refresh_token")
+                        if rotated and str(rotated).strip() and str(rotated) != decrypted_refresh:
+                            try:
+                                self.token_storage.persist_rotated_refresh_token(auth.org_id, str(rotated))
+                            except Exception as rotate_exc:  # noqa: BLE001
+                                # The session itself is still usable, but the operator must know the
+                                # rotated credential was not stored durably.
+                                auth.last_oauth_error = (
+                                    f"Rotated refresh token could not be persisted: {rotate_exc}"
+                                )
+                        else:
+                            self.token_storage.persist_all_orgs_to_disk()
                         return True
                 elif resp.status_code in (400, 401):
                     err_desc = "Saved Salesforce OAuth session expired or was revoked."

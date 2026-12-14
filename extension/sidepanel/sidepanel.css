@@ -1978,6 +1978,18 @@ select {
   text-overflow: ellipsis;
 }
 
+/* Finding F-3: bounded sample datasets are visually marked, never shown as full totals. */
+.dash-card-sub.sample-data-badge {
+  color: #b45309;
+  background: #fef3c7;
+  border: 1px solid #fcd34d;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-weight: 600;
+  max-width: 100%;
+  display: inline-block;
+}
+
 /* Charts & Graphs Grid */
 .dashboard-charts-grid {
   display: grid;

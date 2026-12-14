@@ -1,3 +1,10 @@
+param(
+    # Wave 2 / X-1: this script installs, runs and uninstalls into the REAL per-user AppData tree,
+    # which destroys an operator's existing install, tokens and scan history. It therefore refuses
+    # to run against production AppData unless the caller explicitly acknowledges the data loss.
+    [switch]$AllowDestructiveTest
+)
+
 $ErrorActionPreference = "Stop"
 
 $workspaceRoot = $PSScriptRoot
@@ -6,6 +13,34 @@ function Path-Combine($p1, $p2) {
     return [System.IO.Path]::Combine($p1, $p2)
 }
 $installDir = Path-Combine $env:LOCALAPPDATA "DigiCloud\SalesforceDataQualityManager"
+
+# --- Production AppData guard (Wave 2 / X-1) ------------------------------------------------
+$guardedPaths = @(
+    (Path-Combine (Path-Combine $env:LOCALAPPDATA "DigiCloud") "SalesforceDataQualityManager"),
+    (Path-Combine $env:USERPROFILE ".salesforce-dqm")
+)
+if ($env:DQM_DIR) { $guardedPaths += $env:DQM_DIR }
+
+$existingInstall = $false
+foreach ($candidate in $guardedPaths) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate)) { $existingInstall = $true }
+}
+if ($existingInstall -and -not $AllowDestructiveTest) {
+    Write-Host ""
+    Write-Host "REFUSING TO RUN: an existing Salesforce DQM install or data directory was detected" -ForegroundColor Red
+    Write-Host "  in the real per-user AppData/configuration tree:" -ForegroundColor Red
+    foreach ($candidate in $guardedPaths) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            Write-Host "    - $candidate" -ForegroundColor Red
+        }
+    }
+    Write-Host ""
+    Write-Host "  This verification script performs a SILENT INSTALL, RUN and SILENT UNINSTALL cycle." -ForegroundColor Yellow
+    Write-Host "  Running it here would overwrite/remove that data." -ForegroundColor Yellow
+    Write-Host "  Re-run with -AllowDestructiveTest only on a disposable test machine or VM:" -ForegroundColor Yellow
+    Write-Host "      .\verify_installer_lifecycle.ps1 -AllowDestructiveTest" -ForegroundColor Yellow
+    exit 2
+}
 
 Write-Host "==========================================================================" -ForegroundColor Cyan
 Write-Host "  PHASE 2Q: WINDOWS INSTALLER & BACKGROUND BACKEND VERIFICATION" -ForegroundColor Cyan

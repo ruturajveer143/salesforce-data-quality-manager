@@ -908,8 +908,10 @@ async def test_custom_object_consolidation_skips_cascade_and_aborts_on_reparent_
                 start_time=time.time(),
             )
 
-    # CascadeChild__c was NEVER queried, and victim DELETE was NEVER executed!
-    assert not any("CascadeChild__c" in u for _, u in calls)
+    # Wave 1 (B-1): cascade-delete children are now COUNTED (never reparented), and the victim
+    # DELETE still never happens while a reparent failed.
+    assert any("CascadeChild__c" in u for m, u in calls if m == "GET")
+    assert not any(m == "PATCH" and "CascadeChild__c" in u for m, u in calls)
     assert any("LookupChild__c" in u for _, u in calls)
     assert not any(m == "DELETE" for m, _ in calls)
 
@@ -936,7 +938,7 @@ async def test_bulk_merge_pauses_on_fatal_preflight_and_preserves_surviving_fiel
     # 1. Fatal org mismatch pauses job after first cluster without hammering remaining clusters
     orch_fatal = BulkMergeOrchestrator(soap_merge_client=MagicMock(), audit_store=_MemAudit(), job_store=_NoopStore())
     clusters = [
-        {"clusterId": f"FAT-{i}", "confidenceScore": 95, "suggestedMasterId": f"M{i}", "records": [{"Id": f"M{i}", "Name": "X"}, {"Id": f"V{i}", "Name": "X"}]}
+        {"matchLabel": "confirmed", "clusterId": f"FAT-{i}", "confidenceScore": 95, "suggestedMasterId": f"M{i}", "records": [{"Id": f"M{i}", "Name": "X"}, {"Id": f"V{i}", "Name": "X"}]}
         for i in range(3)
     ]
     job_f = orch_fatal.create_job("00D_DIFFERENT_ORG_ZZ", "Account", clusters, "STANDARD_ENTERPRISE")
@@ -986,7 +988,7 @@ async def test_bulk_merge_pauses_on_fatal_preflight_and_preserves_surviving_fiel
     job_r = orch_retry.create_job(
         "00D000000000001AAA",
         "Account",
-        [{"clusterId": "PR-1", "confidenceScore": 95, "suggestedMasterId": "M1", "records": [{"Id": "M1", "Name": "Co", "Website": ""}, {"Id": "V1", "Name": "Co", "Website": "https://keep.example.com"}]}],
+        [{"matchLabel": "confirmed", "clusterId": "PR-1", "confidenceScore": 95, "suggestedMasterId": "M1", "records": [{"Id": "M1", "Name": "Co", "Website": ""}, {"Id": "V1", "Name": "Co", "Website": "https://keep.example.com"}]}],
         "STANDARD_ENTERPRISE",
     )
     orch_retry.approve_job(job_r.job_id, True)
